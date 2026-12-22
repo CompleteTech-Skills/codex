@@ -4,6 +4,7 @@ Run manually; these tests are not wired into CI:
     python3 -B -m unittest discover -s codex-rs/skills/tests -p 'test_*.py'
 """
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -12,15 +13,15 @@ import tempfile
 import unittest
 
 
-INSTALLER = (
+SCRIPTS_DIR = (
     Path(__file__).resolve().parents[1]
     / "src"
     / "assets"
     / "samples"
     / "skill-installer"
     / "scripts"
-    / "install-skill-from-github.py"
 )
+INSTALLER = SCRIPTS_DIR / "install-skill-from-github.py"
 
 
 class SkillInstallerSymlinkTests(unittest.TestCase):
@@ -131,6 +132,38 @@ class SkillInstallerSymlinkTests(unittest.TestCase):
         self.assertEqual(
             installed_alias.read_text(encoding="utf-8"), "safe skill contents\n"
         )
+
+
+class SkillInstallerSecurityTests(unittest.TestCase):
+    def test_github_request_rejects_non_https_schemes(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "github_utils", SCRIPTS_DIR / "github_utils.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        for bad_url in ("http://github.com/openai/skills", "file:///etc/passwd", "https://"):
+            with self.assertRaises(ValueError):
+                module.github_request(bad_url, "codex-test")
+
+    def test_build_repo_ssh_preserves_remote_format(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "install_skill_from_github", INSTALLER
+            )
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["install_skill_from_github"] = module
+            spec.loader.exec_module(module)
+            self.assertEqual(
+                module._build_repo_ssh("openai", "skills"),
+                "git@github.com:openai/skills.git",
+            )
+        finally:
+            sys.path.pop(0)
+            sys.modules.pop("install_skill_from_github", None)
 
 
 if __name__ == "__main__":
