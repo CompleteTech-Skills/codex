@@ -217,7 +217,7 @@ python "$IMAGE_GEN" generate-batch \
   --out-dir output/imagegen/batch \
   --concurrency 5
 
-rm -f tmp/imagegen/prompts.jsonl
+# When finished, remove the temporary tmp/imagegen/prompts.jsonl input file after confirming the path.
 ```
 
 Notes:

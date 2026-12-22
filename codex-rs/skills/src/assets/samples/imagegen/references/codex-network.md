@@ -17,7 +17,7 @@ If you trust the repo and want fewer prompts, use a configuration or profile tha
 - enables network for the sandbox mode you plan to use
 - sets an approval policy that matches your risk tolerance
 
-Example `~/.codex/config.toml` pattern:
+Example workspace-write profile pattern (configured explicitly by the user in their Codex settings, outside this skill):
 
 ```toml
 approval_policy = "on-request"
