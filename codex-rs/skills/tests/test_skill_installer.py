@@ -4,13 +4,19 @@ Run manually; these tests are not wired into CI:
     python3 -B -m unittest discover -s codex-rs/skills/tests -p 'test_*.py'
 """
 
+from email.message import Message
 import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import urllib.error
+import urllib.request
+import urllib.response
 
 
 SCRIPTS_DIR = (
@@ -135,17 +141,59 @@ class SkillInstallerSymlinkTests(unittest.TestCase):
 
 
 class SkillInstallerSecurityTests(unittest.TestCase):
-    def test_github_request_rejects_non_https_schemes(self) -> None:
+    def _load_github_utils(self):
         spec = importlib.util.spec_from_file_location(
             "github_utils", SCRIPTS_DIR / "github_utils.py"
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        return module
 
+    def test_github_request_rejects_non_https_schemes(self) -> None:
+        module = self._load_github_utils()
         for bad_url in ("http://github.com/openai/skills", "file:///etc/passwd", "https://"):
             with self.assertRaises(ValueError):
                 module.github_request(bad_url, "codex-test")
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"}, clear=True)
+    def test_github_request_scopes_credentials_to_https_origin(self) -> None:
+        module = self._load_github_utils()
+        url = "https://api.example.invalid/start"
+        for location, expected in (
+            ("/next", "token fixture"),
+            ("https://api.example.invalid:443/next", "token fixture"),
+            ("https://api.example.invalid:8443/next", None),
+            ("https://cdn.example.invalid/next", None),
+            ("http://api.example.invalid/next", None),
+        ):
+            with self.subTest(location=location):
+                seen = []
+
+                def respond(req):
+                    seen.append(req.get_header("Authorization"))
+                    headers = Message()
+                    if len(seen) == 1:
+                        headers["Location"] = location
+                    response = urllib.response.addinfourl(
+                        io.BytesIO(b"ok"),
+                        headers,
+                        req.full_url,
+                        302 if len(seen) == 1 else 200,
+                    )
+                    response.msg = "fixture"
+                    return response
+
+                with patch.object(
+                    urllib.request.HTTPSHandler, "https_open", side_effect=respond
+                ), patch("socket.create_connection", side_effect=AssertionError):
+                    if location.startswith("http:"):
+                        with self.assertRaises(urllib.error.URLError):
+                            module.github_request(url, "codex-test")
+                        self.assertEqual(seen, ["token fixture"])
+                    else:
+                        self.assertEqual(module.github_request(url, "codex-test"), b"ok")
+                        self.assertEqual(seen, ["token fixture", expected])
 
     def test_build_repo_ssh_preserves_remote_format(self) -> None:
         sys.path.insert(0, str(SCRIPTS_DIR))
