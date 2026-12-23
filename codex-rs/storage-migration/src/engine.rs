@@ -197,6 +197,21 @@ pub struct ActivationState {
     pub dataset_id: Option<Uuid>,
 }
 
+impl ActivationState {
+    /// Identify the run to recheck under lock. A different holder can only be
+    /// considered for local cleanup while this same generation is open.
+    pub(crate) fn rollback_holder(&self, run_id: Uuid, source: ActivationTarget) -> Option<Uuid> {
+        if self.retired
+            || self.generation != source.generation
+            || self.dataset_id != Some(source.dataset_id)
+        {
+            return None;
+        }
+        self.run_id
+            .filter(|held| *held == run_id || !self.migrating)
+    }
+}
+
 fn target(error: impl std::fmt::Display) -> MigrationError {
     MigrationError::Target(error.to_string())
 }
@@ -415,7 +430,7 @@ impl Migrator {
     }
 
     /// Reopen only this staged home's explicitly owned export. Foreign runs and imports
-    /// remain fenced; a missing run is harmless only while the dataset is still open.
+    /// remain fenced; a missing run is a no-op only for an open dataset with no held run.
     pub async fn abandon_export_owned(
         &self,
         run_id: Uuid,
@@ -425,14 +440,15 @@ impl Migrator {
             .await
     }
 
-    /// Keep the activation row locked while removing this operation's local intent. If that
-    /// removal fails, the SQL transaction rolls back and ordinary writers remain fenced.
+    /// Abandon the exact export before removing its local recovery markers. Cancellation leaves
+    /// the already-authoritative remote dataset in place, so its durable SQL transition must
+    /// precede local cleanup.
     pub(crate) async fn abandon_export_after(
         &self,
         run_id: Uuid,
         expected: ActivationTarget,
         allow_unstarted: bool,
-        rollback: impl FnOnce() -> Result<(), MigrationError>,
+        cleanup: impl FnOnce() -> Result<(), MigrationError>,
     ) -> Result<(), MigrationError> {
         let fingerprint = self.source.fingerprint().await.map_err(source)?;
         let mut connection = self.connection().await?;
@@ -450,10 +466,10 @@ impl Migrator {
             return Err(MigrationError::TargetBusy);
         }
         let run = sqlx::query(
-            "SELECT direction, source_fingerprint, state FROM storage_migration_runs WHERE run_id = $1",
+            "SELECT direction, source_fingerprint, state FROM storage_migration_runs WHERE run_id = $1 FOR UPDATE",
         ).bind(run_id).fetch_optional(&mut *tx).await.map_err(target)?;
         let Some(run) = run else {
-            if state == "open" && allow_unstarted {
+            if state == "open" && allow_unstarted && held.is_none() {
                 return Ok(());
             }
             return Err(MigrationError::TargetBusy);
@@ -469,25 +485,118 @@ impl Migrator {
         }
         let run_state: String = run.try_get("state").map_err(target)?;
         if state == "open" && run_state == "abandoned" {
-            rollback()?;
+            cleanup()?;
+            tx.commit().await.map_err(target)?;
             return Ok(());
         }
         if state != "migrating" || !matches!(run_state.as_str(), "running" | "verified") {
             return Err(MigrationError::TargetBusy);
         }
-        rollback()?;
         let now = chrono::Utc::now().timestamp_millis();
-        sqlx::query("UPDATE storage_migration_runs SET state = 'abandoned', updated_at_ms = $2 WHERE run_id = $1")
+        let abandoned = sqlx::query("UPDATE storage_migration_runs SET state = 'abandoned', updated_at_ms = $2 WHERE run_id = $1")
             .bind(run_id).bind(now).execute(&mut *tx).await.map_err(target)?;
-        sqlx::query(
+        if abandoned.rows_affected() != 1 {
+            return Err(MigrationError::TargetBusy);
+        }
+        let reopened = sqlx::query(
             "UPDATE storage_activation SET state = 'open', updated_at_ms = $1 WHERE singleton",
         )
         .bind(now)
         .execute(&mut *tx)
         .await
         .map_err(target)?;
+        if reopened.rows_affected() != 1 {
+            return Err(MigrationError::TargetBusy);
+        }
+        tx.commit().await.map_err(target)?;
+
+        // The SQL transition is now durable. Re-lock and revalidate before touching local
+        // evidence; another export may have claimed the open dataset after the first commit.
+        let mut tx = connection.begin().await.map_err(target)?;
+        let activation = sqlx::query(
+            "SELECT state, run_id, generation, dataset_id FROM storage_activation WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(target)?;
+        let state: String = activation.try_get("state").map_err(target)?;
+        let held: Option<Uuid> = activation.try_get("run_id").map_err(target)?;
+        let generation: i64 = activation.try_get("generation").map_err(target)?;
+        let dataset: Option<String> = activation.try_get("dataset_id").map_err(target)?;
+        if state != "open"
+            || held != Some(run_id)
+            || generation != expected.generation
+            || dataset.as_deref() != Some(expected.dataset_id.to_string().as_str())
+        {
+            return Err(MigrationError::TargetBusy);
+        }
+        let run = sqlx::query(
+            "SELECT direction, source_fingerprint, state FROM storage_migration_runs WHERE run_id = $1 FOR UPDATE",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(target)?
+        .ok_or(MigrationError::TargetBusy)?;
+        if run.try_get::<String, _>("direction").map_err(target)? != "export"
+            || run
+                .try_get::<String, _>("source_fingerprint")
+                .map_err(target)?
+                != fingerprint
+            || run.try_get::<String, _>("state").map_err(target)? != "abandoned"
+        {
+            return Err(MigrationError::TargetBusy);
+        }
+        cleanup()?;
         tx.commit().await.map_err(target)?;
         Ok(())
+    }
+
+    /// An export can lose the acknowledgement of its durable abandonment, then another
+    /// host can export and cancel. Lock the same open dataset and both abandoned runs
+    /// while the first host clears its own markers. Never change the newer run.
+    pub(crate) async fn cleanup_superseded_export(
+        &self,
+        run_id: Uuid,
+        newer_run: Uuid,
+        expected: ActivationTarget,
+        staged_home: &std::path::Path,
+        cleanup: impl FnOnce() -> Result<(), MigrationError>,
+    ) -> Result<(), MigrationError> {
+        if run_id == newer_run || self.source.home() != staged_home {
+            return Err(MigrationError::TargetBusy);
+        }
+        let fingerprint = self.source.fingerprint().await.map_err(source)?;
+        let mut connection = self.connection().await?;
+        let mut tx = connection.begin().await.map_err(target)?;
+        sqlx::query(
+            "SELECT 1 FROM storage_activation WHERE singleton AND state = 'open' \
+             AND run_id = $1 AND dataset_id = $2 AND generation = $3 FOR UPDATE",
+        )
+        .bind(newer_run)
+        .bind(expected.dataset_id.to_string())
+        .bind(expected.generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(target)?
+        .ok_or(MigrationError::TargetBusy)?;
+        sqlx::query(
+            "SELECT 1 FROM storage_migration_runs AS original \
+             JOIN storage_migration_runs AS newer ON newer.run_id = $2 \
+             WHERE original.run_id = $1 AND original.source_fingerprint = $3 \
+             AND original.direction = 'export' AND original.state = 'abandoned' \
+             AND newer.direction = 'export' AND newer.state = 'abandoned' \
+             FOR UPDATE OF original, newer",
+        )
+        .bind(run_id)
+        .bind(newer_run)
+        .bind(fingerprint)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(target)?
+        .ok_or(MigrationError::TargetBusy)?;
+        cleanup()?;
+        tx.commit().await.map_err(target)
     }
 
     /// Hand the store back to local storage: after a verified export, close it to every writer for
