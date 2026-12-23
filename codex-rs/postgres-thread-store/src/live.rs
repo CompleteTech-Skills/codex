@@ -11,6 +11,7 @@ use codex_git_utils::collect_git_info;
 use codex_git_utils::get_git_repo_root;
 use codex_postgres_rollout_store::RolloutStoreError;
 use codex_postgres_rollout_store::append_in;
+use codex_postgres_rollout_store::validate_append_request;
 use codex_postgres_runtime::PostgresPool;
 use codex_postgres_runtime::ThreadOwnership;
 use codex_postgres_runtime::require_storage_open;
@@ -68,7 +69,7 @@ impl Ordinals {
     fn current(self) -> ThreadStoreResult<Option<u64>> {
         match self {
             Self::Legacy => Ok(None),
-            Self::Paginated { next } => next.map(Some).ok_or(ThreadStoreError::Internal {
+            Self::Paginated { next } => next.map(Some).ok_or(ThreadStoreError::InvalidRequest {
                 message: "paginated rollout record ordinal overflow".to_string(),
             }),
         }
@@ -209,7 +210,16 @@ impl LiveThread {
         thread_id: ThreadId,
         default_model_provider_id: &str,
     ) -> ThreadStoreResult<()> {
-        if self.staged.is_none() {
+        self.stage_pending().await?;
+        self.commit_staged(pool, thread_id, default_model_provider_id)
+            .await
+    }
+
+    /// Preserve the pending items and ordinal cursor until the whole batch is representable.
+    async fn stage_pending(&mut self) -> ThreadStoreResult<()> {
+        if let Some((lines, _)) = &self.staged {
+            validate_append_request(self.next_position, lines).map_err(rollout_error)?;
+        } else {
             let mut items = Vec::new();
             if let Some(meta) = self.meta.as_ref() {
                 let git = if get_git_repo_root(&self.cwd).is_some() {
@@ -249,13 +259,13 @@ impl LiveThread {
                 lines.push((ordinal, json));
                 ordinals.advance();
             }
+            validate_append_request(self.next_position, &lines).map_err(rollout_error)?;
             self.staged = Some((lines, items));
             self.ordinals = ordinals;
             self.meta = None;
             self.pending.clear();
         }
-        self.commit_staged(pool, thread_id, default_model_provider_id)
-            .await
+        Ok(())
     }
 
     async fn commit_staged(
@@ -267,7 +277,6 @@ impl LiveThread {
         let Some((lines, items)) = self.staged.clone() else {
             return Ok(());
         };
-        let count = lines.len() as u64;
         if self
             .ownership
             .as_ref()
@@ -289,7 +298,7 @@ impl LiveThread {
             .map_err(|error| ThreadStoreError::Internal {
                 message: format!("PostgreSQL thread storage is unavailable: {error:?}"),
             })?;
-        let outcome: Result<(), ThreadStoreError> = async {
+        let outcome: ThreadStoreResult<u64> = async {
             let mut tx = connection.begin().await.map_err(database)?;
             require_storage_open(&mut tx)
                 .await
@@ -344,15 +353,14 @@ impl LiveThread {
                 .map_err(|error| ThreadStoreError::Internal {
                     message: format!("failed to write thread metadata: {error}"),
                 })?;
-            append_in(&mut tx, thread_id, expected, &lines)
+            let next_position = append_in(&mut tx, thread_id, expected, &lines)
                 .await
                 .map_err(rollout_error)?;
             tx.commit().await.map_err(database)?;
-            Ok(())
+            Ok(next_position)
         }
         .await;
-        outcome?;
-        self.next_position = expected + count;
+        self.next_position = outcome?;
         self.staged = None;
         self.materialized = true;
         Ok(())
@@ -380,6 +388,9 @@ fn database(error: sqlx::Error) -> ThreadStoreError {
 
 pub(crate) fn rollout_error(error: RolloutStoreError) -> ThreadStoreError {
     match error {
+        RolloutStoreError::InvalidRequest(message) => ThreadStoreError::InvalidRequest {
+            message: message.to_string(),
+        },
         RolloutStoreError::MissingThread(thread_id) => {
             ThreadStoreError::ThreadNotFound { thread_id }
         }
@@ -409,5 +420,71 @@ pub(crate) fn canonical_history_mode(items: &[RolloutItem]) -> ThreadHistoryMode
 fn ownership_lost(thread_id: ThreadId) -> ThreadStoreError {
     ThreadStoreError::Conflict {
         message: format!("the writer lease for thread {thread_id} was lost"),
+    }
+}
+
+#[cfg(test)]
+mod rollout_request_tests {
+    use super::*;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::UserMessageEvent;
+
+    #[tokio::test]
+    async fn invalid_batch_preserves_pending_items_and_cursor_before_commit() {
+        let max = i64::MAX as u64;
+        for (position, last_ordinal) in [(max - 1, None), (0, Some(max - 1)), (0, Some(u64::MAX))] {
+            let mut live = LiveThread::for_resume(
+                ThreadHistoryMode::Paginated,
+                PathBuf::new(),
+                ThreadMemoryMode::Enabled,
+                position,
+                last_ordinal,
+            );
+            let ordinals = live.ordinals;
+            let item = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent::default()));
+            live.queue(vec![item.clone(), item]);
+            assert!(matches!(
+                live.stage_pending().await,
+                Err(ThreadStoreError::InvalidRequest { .. })
+            ));
+            assert!(live.staged.is_none());
+            assert_eq!(live.pending.len(), 2);
+            assert_eq!(live.ordinals, ordinals);
+            assert_eq!(live.next_position, position);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_retry_keeps_the_original_staged_lines() {
+        let max = i64::MAX as u64;
+        let mut live = LiveThread::for_resume(
+            ThreadHistoryMode::Paginated,
+            PathBuf::new(),
+            ThreadMemoryMode::Enabled,
+            max - 1,
+            Some(max - 1),
+        );
+        let item = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent::default()));
+        live.queue(vec![item]);
+        live.stage_pending().await.expect("valid boundary");
+        let original = live.staged.as_ref().expect("staged").0.clone();
+        assert_eq!(original[0].0, Some(max));
+        live.next_position = max;
+        assert!(matches!(
+            live.stage_pending().await,
+            Err(ThreadStoreError::InvalidRequest { .. })
+        ));
+        assert_eq!(live.staged.as_ref().expect("retained").0, original);
+    }
+
+    #[test]
+    fn invalid_rollout_request_preserves_public_error_class() {
+        let mapped = rollout_error(RolloutStoreError::InvalidRequest(
+            "ordinal exceeds PostgreSQL BIGINT",
+        ));
+        assert!(
+            matches!(mapped, ThreadStoreError::InvalidRequest { message }
+            if message == "ordinal exceeds PostgreSQL BIGINT")
+        );
     }
 }
