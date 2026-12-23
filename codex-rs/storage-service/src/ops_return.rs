@@ -9,12 +9,14 @@ use crate::PlanAction;
 use crate::StorageError;
 use crate::journal::OperationRecord;
 use crate::journal::OperationState;
+use crate::journal::ReturnSource;
 use crate::ops::Confirmation;
 use crate::ops::RecoveryKind;
 use crate::ops::RecoveryReport;
 use crate::service::StorageService;
 use codex_state::SqliteConfig;
 use codex_storage_authority::read_cutover;
+use codex_storage_migration::ActivationTarget;
 use codex_storage_migration::Migrator;
 use codex_storage_migration::RecoveryOutcome;
 use codex_storage_migration::ReturnCutover;
@@ -22,6 +24,7 @@ use codex_storage_migration::SqliteSource;
 use codex_storage_migration::SqliteTarget;
 use codex_storage_migration::read_plan;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use sha2::Digest;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -34,6 +37,75 @@ fn internal<E>(_: E) -> StorageError {
 }
 
 impl StorageService {
+    fn check_return_intent(&self, record: &OperationRecord) -> Result<(), StorageError> {
+        let source = self.return_source(record)?;
+        if let Some(intent) = read_cutover(&self.inputs.codex_home).map_err(internal)?
+            && (Some(intent.run_id) != record.run_id
+                || intent.dataset_id != source.dataset_id
+                || i64::try_from(intent.from_generation).ok() != Some(source.generation)
+                || i64::try_from(intent.to_generation).ok() != source.generation.checked_add(1)
+                || intent.target != codex_storage_authority::ActiveBackend::Local)
+        {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        if let Some(plan) = read_plan(&self.inputs.codex_home).map_err(internal)?
+            && (Some(plan.run_id) != record.run_id
+                || plan.staged_home != self.staged_home(record.operation_id))
+        {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        Ok(())
+    }
+    fn return_source(&self, record: &OperationRecord) -> Result<ActivationTarget, StorageError> {
+        let source = record
+            .return_source
+            .as_ref()
+            .ok_or(StorageError(BlockerCode::OperationConflict))?;
+        let profile = self
+            .inputs
+            .candidate
+            .as_ref()
+            .ok_or(StorageError(BlockerCode::NoCandidateProfile))?;
+        let destination = format!(
+            "{}:{}/{}/{}",
+            profile.endpoint(),
+            profile.port(),
+            profile.database(),
+            profile.namespace()
+        );
+        if source.destination != destination {
+            return Err(StorageError(BlockerCode::DatasetMismatch));
+        }
+        let local_matches = match codex_storage_authority::authority_state(&self.inputs.codex_home)
+        {
+            Ok(codex_storage_authority::AuthorityState::Remote(local)) => {
+                local.identity.dataset_id == source.dataset_id
+                    && i64::try_from(local.identity.generation).ok() == Some(source.generation)
+            }
+            Ok(codex_storage_authority::AuthorityState::CutoverInProgress(intent)) => {
+                Some(intent.run_id) == record.run_id
+                    && intent.dataset_id == source.dataset_id
+                    && i64::try_from(intent.from_generation).ok() == Some(source.generation)
+                    && intent.target == codex_storage_authority::ActiveBackend::Local
+            }
+            Ok(codex_storage_authority::AuthorityState::Local(local)) => {
+                matches!(
+                    record.state,
+                    OperationState::Committing | OperationState::Failed
+                ) && local.identity.dataset_id == source.dataset_id
+                    && i64::try_from(local.identity.generation).ok()
+                        == source.generation.checked_add(1)
+            }
+            _ => false,
+        };
+        if !local_matches {
+            return Err(StorageError(BlockerCode::DatasetMismatch));
+        }
+        Ok(ActivationTarget {
+            dataset_id: source.dataset_id,
+            generation: source.generation,
+        })
+    }
     pub(crate) fn staged_home(&self, operation_id: Uuid) -> PathBuf {
         self.inputs
             .codex_home
@@ -77,7 +149,25 @@ impl StorageService {
         confirmation: Confirmation,
     ) -> Result<(OperationRecord, bool), StorageError> {
         if let Some(existing) = self.journal.read(operation_id).map_err(internal)? {
-            return Ok((existing, false));
+            if existing.action != PlanAction::Return {
+                return Err(StorageError(BlockerCode::OperationConflict));
+            }
+            let expected_plan = uuid::Uuid::from_slice(
+                &sha2::Sha256::digest(existing.plan_digest.as_bytes())[..16],
+            )
+            .map_err(internal)?;
+            if !confirmation.writers_stopped || expected_plan != plan_id {
+                return Err(StorageError(BlockerCode::NotConfirmed));
+            }
+            let retry = existing.run_id.is_some()
+                && matches!(
+                    existing.state,
+                    OperationState::Planned
+                        | OperationState::Copying
+                        | OperationState::Verifying
+                        | OperationState::Failed
+                );
+            return Ok((existing, retry));
         }
         if !confirmation.writers_stopped {
             return Err(StorageError(BlockerCode::NotConfirmed));
@@ -94,8 +184,20 @@ impl StorageService {
             action: PlanAction::Return,
             plan_digest: plan.digest,
             state: OperationState::Planned,
-            run_id: None,
-            return_source: None,
+            // Persist the owner before the remote transaction can fence writers. A lost
+            // export acknowledgement must not lose the only handle capable of recovery.
+            run_id: Some(Uuid::now_v7()),
+            return_source: Some(ReturnSource {
+                dataset_id: plan
+                    .connection
+                    .dataset_id
+                    .ok_or(StorageError(BlockerCode::DatasetMismatch))?,
+                generation: plan
+                    .connection
+                    .generation
+                    .ok_or(StorageError(BlockerCode::DatasetMismatch))?,
+                destination: plan.destination,
+            }),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
             blocker: None,
@@ -111,7 +213,7 @@ impl StorageService {
         Ok((record, true))
     }
 
-    /// Export and verify a prepared return. Does nothing if this process already drives it.
+    /// Export and verify a prepared return. Does nothing if this process or another already drives it.
     pub async fn run_return(
         &self,
         mut record: OperationRecord,
@@ -119,19 +221,51 @@ impl StorageService {
         let Some(_claim) = self.claim(record.operation_id) else {
             return Ok(record);
         };
+        let _owner = match self.journal.claim_return(record.operation_id) {
+            Ok(owner) => owner,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return self.operation(record.operation_id);
+            }
+            Err(_) => return Err(StorageError(BlockerCode::OperationConflict)),
+        };
+        record = self.operation(record.operation_id)?;
+        if record.action != PlanAction::Return
+            || !matches!(
+                record.state,
+                OperationState::Planned
+                    | OperationState::Copying
+                    | OperationState::Verifying
+                    | OperationState::Failed
+            )
+        {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
         self.export_and_verify(&mut record).await?;
         Ok(record)
     }
 
     async fn export_and_verify(&self, record: &mut OperationRecord) -> Result<(), StorageError> {
+        let run_id = match record.run_id {
+            Some(run_id) => run_id,
+            None => return Err(self.fail(record, BlockerCode::OperationConflict)),
+        };
+        let source = match self.return_source(record) {
+            Ok(source) => source,
+            Err(error) => return Err(self.fail(record, error.0)),
+        };
+        let staged_home = self.staged_home(record.operation_id);
+        if std::fs::create_dir_all(&staged_home).is_err() {
+            return Err(self.fail(record, BlockerCode::StagingFailed));
+        }
+        let config = match self.staged_config(&staged_home) {
+            Ok(config) => config,
+            Err(error) => return Err(self.fail(record, error.0)),
+        };
+        self.save(record, OperationState::Copying)?;
         let storage = match self.connect().await {
             Ok(storage) => storage,
             Err(error) => return Err(self.fail(record, error.0)),
         };
-        self.save(record, OperationState::Copying)?;
-        let staged_home = self.staged_home(record.operation_id);
-        std::fs::create_dir_all(&staged_home).map_err(internal)?;
-        let config = self.staged_config(&staged_home)?;
         let target = match SqliteTarget::create(
             config.clone(),
             self.inputs.codex_home.clone(),
@@ -146,7 +280,7 @@ impl StorageService {
             }
         };
         let exporter = Migrator::new(self.staged_source(config), storage.pool().clone());
-        let summary = match exporter.export(&target).await {
+        let summary = match exporter.export_owned(&target, run_id, source).await {
             Ok(summary) => summary,
             Err(error) => {
                 target.close().await;
@@ -160,7 +294,11 @@ impl StorageService {
             .iter()
             .map(|(domain, rows)| (domain.name().to_string(), *rows))
             .collect();
-        self.save(record, OperationState::Verifying)?;
+        if let Err(error) = self.save(record, OperationState::Verifying) {
+            target.close().await;
+            storage.close().await;
+            return Err(error);
+        }
         let verified = exporter.verify(summary.run_id).await;
         target.close().await;
         storage.close().await;
@@ -259,41 +397,75 @@ impl StorageService {
         &self,
         mut record: OperationRecord,
     ) -> Result<OperationRecord, StorageError> {
-        let storage = self.connect().await?;
+        let Some(_claim) = self.claim(record.operation_id) else {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        };
+        let _owner = self
+            .journal
+            .claim_return(record.operation_id)
+            .map_err(|_| StorageError(BlockerCode::OperationConflict))?;
+        record = self.operation(record.operation_id)?;
+        if record.action != PlanAction::Return
+            || matches!(
+                record.state,
+                OperationState::Active | OperationState::Cancelled
+            )
+        {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        let run_id = record
+            .run_id
+            .ok_or(StorageError(BlockerCode::OperationConflict))?;
+        if record.return_source.is_none() {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        if record.state == OperationState::Planned
+            && !read_cutover(&self.inputs.codex_home)
+                .map_err(internal)?
+                .is_some_and(|intent| intent.run_id == run_id)
+            && !read_plan(&self.inputs.codex_home)
+                .map_err(internal)?
+                .is_some_and(|plan| plan.run_id == run_id)
+        {
+            record.blocker = None;
+            self.save(&mut record, OperationState::Cancelled)?;
+            return Ok(record);
+        }
+        let source = self.return_source(&record)?;
         let staged_home = self.staged_home(record.operation_id);
         let config = self.staged_config(&staged_home)?;
-        let migrator = Migrator::new(self.staged_source(config), storage.pool().clone());
+        let storage = self.connect().await?;
+        let migrator = Migrator::new(self.staged_source(config.clone()), storage.pool().clone());
         let returning = ReturnCutover::new(
             self.inputs.codex_home.clone(),
             staged_home,
-            Migrator::new(
-                self.staged_source(self.staged_config(&self.staged_home(record.operation_id))?),
-                storage.pool().clone(),
-            ),
+            Migrator::new(self.staged_source(config), storage.pool().clone()),
         );
-        if read_cutover(&self.inputs.codex_home)
-            .map_err(internal)?
-            .is_some()
-        {
-            returning
-                .abort()
-                .await
-                .map_err(|error| StorageError(error.into()))?;
-        }
-        if let Some(run_id) = record.run_id {
-            // A run that was never retired only read the dataset, so abandoning it reopens it.
-            let state = migrator
-                .activation_state()
-                .await
-                .map_err(|error| StorageError(error.into()))?;
-            if state.migrating && state.run_id == Some(run_id) {
+        let result = async {
+            let intent = read_cutover(&self.inputs.codex_home).map_err(internal)?;
+            if let Some(intent) = &intent
+                && (intent.run_id != run_id
+                    || intent.target != codex_storage_authority::ActiveBackend::Local)
+            {
+                return Err(StorageError(BlockerCode::OperationConflict));
+            }
+            if intent.is_some() {
+                self.check_return_intent(&record)?;
+                returning
+                    .abort()
+                    .await
+                    .map_err(|error| StorageError(error.into()))?;
+            } else {
                 migrator
-                    .abandon(run_id)
+                    .abandon_export_owned(run_id, source)
                     .await
                     .map_err(|error| StorageError(error.into()))?;
             }
+            Ok(())
         }
+        .await;
         storage.close().await;
+        result?;
         record.blocker = None;
         self.save(&mut record, OperationState::Cancelled)?;
         Ok(record)
