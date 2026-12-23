@@ -340,7 +340,9 @@ fn checked_request_position(position: u64) -> Result<i64, RolloutStoreError> {
         .map_err(|_| RolloutStoreError::InvalidRequest("position exceeds PostgreSQL BIGINT"))
 }
 
-fn validate_append_request(
+/// Check an entire append before staging changes or acquiring a connection.
+/// Returns the next position the batch would produce.
+pub fn validate_append_request(
     expected: u64,
     lines: &[(Option<u64>, String)],
 ) -> Result<u64, RolloutStoreError> {
