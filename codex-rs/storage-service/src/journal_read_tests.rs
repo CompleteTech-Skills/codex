@@ -109,13 +109,9 @@ fn checked_entry_limit_accepts_boundary_and_refuses_next_without_omission() {
     assert!(journal.list_checked().unwrap().is_empty());
     let extra = journal.directory.join("over-boundary.lock");
     std::fs::File::create(&extra).unwrap();
-    assert!(
-        journal
-            .list_checked()
-            .unwrap_err()
-            .to_string()
-            .contains("entry limit")
-    );
+    let error = journal.list_checked().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("entry limit"));
     assert!(extra.exists());
     assert_eq!(
         std::fs::read_dir(&journal.directory).unwrap().count(),
@@ -152,13 +148,44 @@ fn aggregate_exact_boundary_accepts_and_next_record_refuses_before_decode() {
     // Independent invalid JSON with zero remaining budget proves predecode refusal.
     let invalid = journal.path(Uuid::from_u128(10000));
     std::fs::write(&invalid, b"deliberately invalid JSON").unwrap();
-    let error = read_record_bounded(&invalid, Uuid::from_u128(10000), 0).unwrap_err();
+    let mut remaining = 0;
+    let error = read_record_bounded(&invalid, Uuid::from_u128(10000), &mut remaining).unwrap_err();
     assert!(error.to_string().contains("byte limit"));
     assert_eq!(
         std::fs::read(invalid).unwrap(),
         b"deliberately invalid JSON"
     );
 }
+
+#[test]
+fn display_charges_malformed_and_wrong_owner_records_before_skipping_them() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = Journal::new(home.path());
+    std::fs::create_dir(&journal.directory).unwrap();
+    let value = operation();
+    let encoded = serde_json::to_vec(&value).unwrap();
+    let valid = journal.path(value.operation_id);
+    let malformed = journal.path(Uuid::from_u128(72));
+    let wrong_owner = journal.path(Uuid::from_u128(73));
+    let oversized = journal.path(Uuid::from_u128(74));
+    let invalid = b"invalid JSON";
+    std::fs::write(&valid, &encoded).unwrap();
+    assert_eq!(journal.list(), vec![value.clone()]);
+    std::fs::write(&malformed, invalid).unwrap();
+    std::fs::write(&wrong_owner, &encoded).unwrap();
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(RECORD_BYTE_LIMIT as u64 + 1)
+        .unwrap();
+
+    // Supply an explicit order because read_dir does not guarantee one.
+    // The oversized file is rejected from metadata and consumes no read budget.
+    let paths = [oversized, malformed, wrong_owner, valid];
+    let total = invalid.len() + 2 * encoded.len();
+    assert_eq!(Journal::display_records(paths.clone(), total), vec![value]);
+    assert!(Journal::display_records(paths, total - 1).is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn actual_namespace_substitution_after_open_refuses_held_old_record() {

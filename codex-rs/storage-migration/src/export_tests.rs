@@ -3,11 +3,13 @@
 
 use super::tests::reset_target;
 use super::*;
+use codex_postgres_runtime::NamedNamespace;
 use codex_state::SqliteConfig;
 use codex_state::StateRuntime;
 use codex_state::ThreadMetadata;
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// A staged home waiting to be filled, with the directory that owns it.
@@ -29,6 +31,7 @@ pub(super) async fn export_phase(
     pool: &Arc<PostgresPool>,
     source: &SqliteSource,
     threads: &[ThreadMetadata],
+    namespace: Option<&NamedNamespace>,
 ) {
     // A store that was never activated has no dataset to hand back.
     reset_target(pool).await;
@@ -71,10 +74,23 @@ pub(super) async fn export_phase(
             .await,
         Err(MigrationError::TargetBusy)
     ));
+    assert!(matches!(
+        exporter
+            .abandon_export_owned(owned_run, source_identity)
+            .await,
+        Err(MigrationError::TargetBusy)
+    ));
+    {
+        let mut connection = pool.acquire().await.expect("connection");
+        sqlx::query("UPDATE storage_activation SET run_id = NULL WHERE singleton")
+            .execute(&mut *connection)
+            .await
+            .expect("model an open target with no held export");
+    }
     exporter
         .abandon_export_owned(owned_run, source_identity)
         .await
-        .expect("an operation that never fenced can be cancelled without SQL mutation");
+        .expect("an unstarted export is a no-op when no other run holds the target");
     assert_eq!(
         exporter
             .begin(
@@ -294,5 +310,79 @@ pub(super) async fn export_phase(
     assert!(!staged.staged_path(&silent.rollout_path).exists());
     opened.close().await;
     original.close().await;
+    failed_run_after_row_wait(exporter, source_identity, namespace).await;
     reset_target(pool).await;
+}
+
+struct ExportOwner(Uuid, ActivationTarget);
+
+impl ReturnOperationFence for ExportOwner {
+    fn check(&self, run_id: Uuid) -> Result<ActivationTarget, MigrationError> {
+        (run_id == self.0)
+            .then_some(self.1)
+            .ok_or(MigrationError::TargetBusy)
+    }
+
+    fn check_current(&self) -> Result<(), MigrationError> {
+        Ok(())
+    }
+}
+
+async fn failed_run_after_row_wait(
+    exporter: Migrator,
+    source: ActivationTarget,
+    namespace: Option<&NamedNamespace>,
+) {
+    let run_id = Uuid::new_v4();
+    let exporter = exporter.with_return_fence(Arc::new(ExportOwner(run_id, source)), namespace);
+    let fingerprint = exporter.source.fingerprint().await.expect("fingerprint");
+    exporter
+        .begin(&fingerprint, "export", Some(run_id), Some(source))
+        .await
+        .expect("start a fresh owned export");
+
+    let mut writer = exporter.connection().await.expect("writer");
+    let mut failure = writer.begin().await.expect("begin failure");
+    let blocker: i32 = sqlx::query_scalar(
+        "UPDATE storage_migration_runs SET state = 'failed' WHERE run_id = $1 RETURNING pg_backend_pid()",
+    )
+    .bind(run_id)
+    .fetch_one(&mut *failure)
+    .await
+    .expect("hold the failed run uncommitted");
+    let mut observer = exporter.connection().await.expect("observer");
+    let commit_failure = async {
+        // Release the writer only once the verifier is waiting on this backend.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
+                     WHERE $1 = ANY(pg_catalog.pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(&mut *observer)
+                .await
+                .expect("observe lock wait");
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("verifier reached the locked run");
+        failure.commit().await.expect("publish failed state");
+    };
+    let (result, ()) = tokio::join!(exporter.set_run_state(run_id, "verified"), commit_failure);
+    assert!(
+        matches!(result, Err(MigrationError::TargetBusy)),
+        "{result:?}"
+    );
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM storage_migration_runs WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(&mut *observer)
+            .await
+            .expect("read back failure");
+    assert_eq!(state, "failed");
 }

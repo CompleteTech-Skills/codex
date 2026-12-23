@@ -34,6 +34,7 @@ impl Journal {
         if record.operation_id != expected {
             return Err(invalid_record("operation record identity"));
         }
+        self.admit_read(&record)?;
         Ok((record, bytes.len()))
     }
     pub(super) fn read_owned(&self, operation_id: Uuid) -> io::Result<Option<OperationRecord>> {
@@ -48,6 +49,9 @@ impl Journal {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 lease.revalidate()?;
+                if self.active_claim(operation_id)?.is_some() {
+                    return Err(invalid_record("claimed record disappeared"));
+                }
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -61,7 +65,32 @@ impl Journal {
         )
         .map(|(record, _)| Some(record))
     }
-    pub(super) fn list_owned(&self) -> io::Result<Vec<OperationRecord>> {
+    fn read_listed_record(
+        &self,
+        lease: &namespace::Namespace,
+        name: &OsStr,
+        remaining: &mut usize,
+    ) -> io::Result<OperationRecord> {
+        let id = std::path::Path::new(name)
+            .file_stem()
+            .and_then(|part| part.to_str())
+            .and_then(|part| Uuid::parse_str(part).ok())
+            .ok_or_else(|| invalid_record("operation record filename"))?;
+        if name.to_str() != Some(format!("{id}.json").as_str()) {
+            return Err(invalid_record("operation record filename"));
+        }
+        let file = lease.open_regular(name, libc::O_RDONLY)?;
+        // Charge even a failed decode against the display scan's byte budget.
+        let size = usize::try_from(file.metadata()?.len())
+            .map_err(|_| invalid_record("operation record byte limit"))?;
+        if size > RECORD_BYTE_LIMIT || size > *remaining {
+            return Err(invalid_record("operation record byte limit"));
+        }
+        *remaining -= size;
+        self.read_owned_record(lease, name, id, file, size)
+            .map(|(record, _)| record)
+    }
+    pub(super) fn list_owned(&self, mode: ListingMode) -> io::Result<Vec<OperationRecord>> {
         self.validate_claims()?;
         let lease = match self.owned_namespace(false) {
             Ok(lease) => lease,
@@ -70,8 +99,8 @@ impl Journal {
         };
         let mut records = Vec::new();
         let mut owners = std::collections::HashSet::new();
-        let mut bytes = 0_usize;
-        for name in lease.entries(RECORD_COUNT_LIMIT)? {
+        let mut remaining = JOURNAL_BYTE_LIMIT;
+        for name in lease.entries(RECORD_COUNT_LIMIT, mode)? {
             let path = std::path::Path::new(&name);
             if !path
                 .extension()
@@ -80,29 +109,12 @@ impl Journal {
             {
                 continue;
             }
-            let id = path
-                .file_stem()
-                .and_then(|part| part.to_str())
-                .and_then(|part| Uuid::parse_str(part).ok())
-                .ok_or_else(|| invalid_record("operation record filename"))?;
-            if name.to_str() != Some(format!("{id}.json").as_str()) {
-                return Err(invalid_record("operation record filename"));
+            match self.read_listed_record(&lease, &name, &mut remaining) {
+                Ok(record) if owners.insert(record.operation_id) => records.push(record),
+                _ if mode == ListingMode::Display => {}
+                Ok(_) => return Err(invalid_record("duplicate operation owner")),
+                Err(error) => return Err(error),
             }
-            let file = lease.open_regular(&name, libc::O_RDONLY)?;
-            let (record, size) = self.read_owned_record(
-                &lease,
-                &name,
-                id,
-                file,
-                (JOURNAL_BYTE_LIMIT - bytes).min(RECORD_BYTE_LIMIT),
-            )?;
-            bytes = bytes
-                .checked_add(size)
-                .ok_or_else(|| invalid_record("journal byte overflow"))?;
-            if bytes > JOURNAL_BYTE_LIMIT || !owners.insert(id) {
-                return Err(invalid_record("journal byte limit or duplicate owner"));
-            }
-            records.push(record);
         }
         lease.revalidate()?;
         self.validate_claims()?;
@@ -127,6 +139,50 @@ mod tests {
             blocker: None,
             copied: Vec::new(),
         }
+    }
+    #[test]
+    fn malformed_entries_consume_the_display_read_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let journal = Journal::new(home.path());
+        let lease = journal.owned_namespace(true).unwrap();
+        let name = format!("{}.json", Uuid::new_v4());
+        std::fs::write(journal.directory.join(&name), b"{").unwrap();
+        let mut remaining = 1;
+        assert!(
+            journal
+                .read_listed_record(&lease, OsStr::new(&name), &mut remaining)
+                .is_err()
+        );
+        assert_eq!(remaining, 0);
+    }
+    #[test]
+    fn display_keeps_ordered_valid_owners_and_skips_redirects_and_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let journal = Journal::new(home.path());
+        let mut later = record();
+        later.created_at_ms = 2;
+        let earlier = record();
+        journal.create(&later).unwrap();
+        journal.create(&earlier).unwrap();
+        let foreign = record();
+        let path = home.path().join("foreign");
+        std::fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&path, journal.path(foreign.operation_id)).unwrap();
+        std::fs::copy(
+            &path,
+            journal
+                .directory
+                .join(format!("{}.json", foreign.operation_id.simple())),
+        )
+        .unwrap();
+        assert!(journal.list_checked().is_err());
+        assert_eq!(journal.list(), vec![earlier, later]);
+        let lease = journal.owned_namespace(false).unwrap();
+        assert_eq!(lease.entries(2, ListingMode::Display).unwrap().len(), 2);
+        assert_eq!(
+            lease.entries(2, ListingMode::Recovery).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
     #[test]
     fn repeated_cached_listing_then_new_updated_owner_never_reports_false_idle() {
@@ -165,6 +221,27 @@ mod tests {
         assert!(journal.list_checked().is_err());
         assert!(journal.list().is_empty()); // Display only; never an idle authority receipt.
         assert_eq!(Journal::new(&home).read(value.operation_id).unwrap(), None);
+    }
+    #[test]
+    fn claimed_read_refuses_a_different_owner_after_initial_validation() {
+        let home = tempfile::tempdir().unwrap();
+        let journal = Journal::new(home.path());
+        let mut value = record();
+        value.run_id = Some(Uuid::new_v4());
+        journal.create(&value).unwrap();
+        let claim = journal.claim_return(value.operation_id).unwrap();
+        let lease = journal.owned_namespace(false).unwrap();
+        let path = journal.path(value.operation_id);
+        let name = path.file_name().unwrap();
+        claim.revalidate().unwrap();
+        let held = lease.open_regular(name, libc::O_RDONLY).unwrap();
+        // Change the tuple in place, keeping the original file identity intact.
+        value.run_id = Some(Uuid::new_v4());
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = journal
+            .read_owned_record(&lease, name, value.operation_id, held, RECORD_BYTE_LIMIT)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
     #[test]
     fn retained_descriptor_replacement_cannot_adopt_foreign_record() {

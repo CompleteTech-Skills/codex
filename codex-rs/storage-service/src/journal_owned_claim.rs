@@ -29,7 +29,7 @@ pub(super) struct ClaimInner {
     lease: Arc<namespace::Namespace>,
     scratch: Arc<ScratchAdmission>,
     lock_name: OsString,
-    file: std::fs::File,
+    lock: JournalLock,
     original: OperationRecord,
     encoded_bytes: usize,
 }
@@ -44,7 +44,7 @@ impl ClaimInner {
         self.revalidate_admitted()
     }
     fn revalidate_admitted(&self) -> io::Result<()> {
-        self.lease.verify_file(&self.lock_name, &self.file)?;
+        self.lease.verify_file(&self.lock_name, &self.lock.0)?;
         let name = format!("{}.json", self.original.operation_id);
         let mut file = self.lease.open_regular(OsStr::new(&name), libc::O_RDONLY)?;
         let before = file.metadata()?;
@@ -73,12 +73,12 @@ impl ClaimInner {
             || current.action != self.original.action
             || current.plan_digest != self.original.plan_digest
             || current.run_id != self.original.run_id
-            || current.return_source != self.original.return_source
+            || current.return_identity() != self.original.return_identity()
             || current.created_at_ms != self.original.created_at_ms
         {
             return Err(invalid_record("claimed record owner tuple changed"));
         }
-        Ok(())
+        self.lease.verify_file(&self.lock_name, &self.lock.0)
     }
 }
 impl Journal {
@@ -96,14 +96,23 @@ impl Journal {
             RECORD_BYTE_LIMIT,
         )?;
         let lock_name = OsString::from(format!("{operation_id}.lock"));
-        let file = lease.open_regular(&lock_name, libc::O_RDWR | libc::O_CREAT)?;
-        file.try_lock().map_err(io::Error::other)?;
-        lease.verify_file(&lock_name, &file)?;
+        // Only a newly created lock needs a writable handle. If another owner
+        // created it first, reopen that name without creating or modifying it.
+        let file = match lease.open_regular(&lock_name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                lease.open_regular(&lock_name, libc::O_RDONLY)?
+            }
+            Err(error) => return Err(error),
+        };
+        let lock = JournalLock::acquire(file)?;
+        lease.verify_file(&lock_name, &lock.0)?;
         let inner = Arc::new(ClaimInner {
             lease,
             scratch: Arc::clone(&scratch),
             lock_name,
-            file,
+            lock,
             original,
             encoded_bytes,
         });
@@ -134,26 +143,30 @@ impl Journal {
         claims.insert(operation_id, Arc::downgrade(&inner));
         Ok(ReturnClaim(inner))
     }
-    pub(super) fn validate_claim(&self, operation_id: Uuid) -> io::Result<()> {
-        let inner = self
+    pub(super) fn active_claim(&self, operation_id: Uuid) -> io::Result<Option<Arc<ClaimInner>>> {
+        Ok(self
             .claims
             .lock()
             .map_err(|_| invalid_record("journal claims poisoned"))?
             .get(&operation_id)
-            .and_then(Weak::upgrade);
-        if let Some(inner) = inner {
+            .and_then(Weak::upgrade))
+    }
+    pub(super) fn validate_claim(&self, operation_id: Uuid) -> io::Result<()> {
+        if let Some(inner) = self.active_claim(operation_id)? {
             inner.revalidate()?;
         }
         Ok(())
     }
+    // Compare the decoded owner tuple, even if the named file changes again. Initial
+    // acquisition also uses this path with the scratch gate already held.
+    pub(super) fn admit_read(&self, record: &OperationRecord) -> io::Result<()> {
+        if let Some(inner) = self.active_claim(record.operation_id)? {
+            inner.admit_record(record)?;
+        }
+        Ok(())
+    }
     pub(super) fn admit_candidate(&self, record: &OperationRecord) -> io::Result<()> {
-        let inner = self
-            .claims
-            .lock()
-            .map_err(|_| invalid_record("journal claims poisoned"))?
-            .get(&record.operation_id)
-            .and_then(Weak::upgrade);
-        if let Some(inner) = inner {
+        if let Some(inner) = self.active_claim(record.operation_id)? {
             inner.revalidate()?;
             inner.admit_record(record)?;
         }
@@ -319,6 +332,7 @@ mod tests {
             dataset_id: dataset,
             generation: 7,
             destination: "owned destination".into(),
+            failed_before_export: false,
         });
         journal.create(&value).unwrap();
         let claim = journal.claim_return(value.operation_id).unwrap();
@@ -381,6 +395,7 @@ mod tests {
                         dataset_id: Uuid::new_v4(),
                         generation: 2,
                         destination: "foreign destination".into(),
+                        failed_before_export: false,
                     })
                 }
             }
@@ -408,6 +423,30 @@ mod tests {
         claim.revalidate().unwrap();
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(journal.list_checked().unwrap(), vec![original]);
+    }
+    #[test]
+    fn an_existing_read_only_lock_excludes_other_claims_and_can_be_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let journal = Journal::new(home.path());
+        let other = Journal::new(home.path());
+        let value = record();
+        journal.create(&value).unwrap();
+        let lock = journal.path(value.operation_id).with_extension("lock");
+        std::fs::write(&lock, b"persistent lock").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let original = std::fs::File::open(&lock).unwrap();
+
+        let first = journal.claim_return(value.operation_id).unwrap();
+        assert!(other.claim_return(value.operation_id).is_err());
+        drop(first);
+        let next = other.claim_return(value.operation_id).unwrap();
+        next.revalidate().unwrap();
+        next.0
+            .lease
+            .verify_file(&next.0.lock_name, &original)
+            .unwrap();
+        assert_eq!(std::fs::read(&lock).unwrap(), b"persistent lock");
     }
     #[test]
     fn replacement_lock_cannot_be_claimed_as_same_live_operation_or_hide_idle() {

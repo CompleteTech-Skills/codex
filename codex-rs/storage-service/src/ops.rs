@@ -10,6 +10,7 @@ use crate::PlanAction;
 use crate::StorageError;
 use crate::journal::OperationRecord;
 use crate::journal::OperationState;
+use crate::ops_return::recoverable_return;
 use crate::service::StorageService;
 use codex_remote_storage::RemoteStorage;
 use codex_storage_authority::ActiveBackend;
@@ -86,7 +87,7 @@ impl StorageService {
         record: &mut OperationRecord,
         state: OperationState,
     ) -> Result<(), StorageError> {
-        record.state = state;
+        record.transition_to(state);
         record.updated_at_ms = now_ms();
         self.journal.update(record).map_err(internal)
     }
@@ -275,12 +276,25 @@ impl StorageService {
         self.save(record, OperationState::Ready)
     }
 
+    // The previous update synced the file before renaming it, but its directory
+    // sync may have failed. Finish that step on retry, even after a restart.
+    fn confirm_terminal(&self, record: OperationRecord) -> Result<OperationRecord, StorageError> {
+        #[cfg(unix)]
+        {
+            self.journal.sync_parent().map_err(internal)?;
+            if self.operation(record.operation_id)? != record {
+                return Err(StorageError(BlockerCode::OperationConflict));
+            }
+        }
+        Ok(record)
+    }
+
     /// Make a verified copy authoritative. Repeating the call after it succeeded returns the
     /// same record.
     pub async fn activate(&self, operation_id: Uuid) -> Result<OperationRecord, StorageError> {
         let mut record = self.operation(operation_id)?;
         match record.state {
-            OperationState::Active => return Ok(record),
+            OperationState::Active => return self.confirm_terminal(record),
             OperationState::Ready | OperationState::Committing => {}
             OperationState::Planned
             | OperationState::Copying
@@ -327,23 +341,14 @@ impl StorageService {
     /// line with the outcome.
     pub async fn recover(&self) -> Result<RecoveryReport, StorageError> {
         let records = self.journal.list_checked().map_err(internal)?;
-        let returning = read_cutover(&self.inputs.codex_home)
+        let intent = read_cutover(&self.inputs.codex_home).map_err(internal)?;
+        let returning = read_plan(&self.inputs.codex_home)
             .map_err(internal)?
-            .is_some_and(|intent| intent.target == ActiveBackend::Local)
-            || read_plan(&self.inputs.codex_home)
-                .map_err(internal)?
-                .is_some()
-            || records.iter().any(|record| {
-                record.action == PlanAction::Return
-                    && record.run_id.is_some()
-                    && matches!(
-                        record.state,
-                        OperationState::Copying
-                            | OperationState::Verifying
-                            | OperationState::Failed
-                            | OperationState::Committing
-                    )
-            });
+            .is_some()
+            || match &intent {
+                Some(intent) => intent.target == ActiveBackend::Local,
+                None => records.iter().any(recoverable_return),
+            };
         if returning {
             return self.recover_return().await;
         }
@@ -358,7 +363,13 @@ impl StorageService {
             .list_checked()
             .map_err(internal)?
             .into_iter()
-            .filter(|record| record.state == OperationState::Committing)
+            .filter(|record| {
+                record.action == PlanAction::Migrate
+                    && record.state == OperationState::Committing
+                    && intent
+                        .as_ref()
+                        .is_some_and(|intent| record.run_id == Some(intent.run_id))
+            })
         {
             match outcome {
                 RecoveryOutcome::RolledForward { .. } => {
@@ -388,7 +399,7 @@ impl StorageService {
     pub async fn cancel(&self, operation_id: Uuid) -> Result<OperationRecord, StorageError> {
         let mut record = self.operation(operation_id)?;
         match record.state {
-            OperationState::Cancelled => return Ok(record),
+            OperationState::Cancelled => return self.confirm_terminal(record),
             OperationState::Active => return Err(StorageError(BlockerCode::AlreadyRemote)),
             OperationState::Planned
             | OperationState::Copying
