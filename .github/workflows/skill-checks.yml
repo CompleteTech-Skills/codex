@@ -4,14 +4,14 @@ name: Skill checks
 on:
   pull_request:
     paths:
-      - 'codex-rs/skills/**'
-      - '.github/workflows/skill-checks.yml'
+      - "codex-rs/skills/**"
+      - ".github/workflows/skill-checks.yml"
   push:
     branches:
       - main
     paths:
-      - 'codex-rs/skills/**'
-      - '.github/workflows/skill-checks.yml'
+      - "codex-rs/skills/**"
+      - ".github/workflows/skill-checks.yml"
   workflow_dispatch:
 permissions:
   contents: read
