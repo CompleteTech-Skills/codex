@@ -259,6 +259,7 @@ impl StorageService {
                     .generation
                     .ok_or(StorageError(BlockerCode::DatasetMismatch))?,
                 destination: plan.destination,
+                failed_before_export: false,
             }),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
@@ -275,7 +276,7 @@ impl StorageService {
         Ok((record, true))
     }
 
-    /// Export and verify a prepared return. Does nothing if this process already drives it.
+    /// Export and verify a prepared return. Does nothing if this process or another already drives it.
     pub async fn run_return(
         &self,
         mut record: OperationRecord,
@@ -283,10 +284,13 @@ impl StorageService {
         let Some(_claim) = self.claim(record.operation_id) else {
             return Ok(record);
         };
-        let _owner = self
-            .journal
-            .claim_return(record.operation_id)
-            .map_err(|_| StorageError(BlockerCode::OperationConflict))?;
+        let _owner = match self.journal.claim_return(record.operation_id) {
+            Ok(owner) => owner,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return self.operation(record.operation_id);
+            }
+            Err(_) => return Err(StorageError(BlockerCode::OperationConflict)),
+        };
         record = self.operation(record.operation_id)?;
         if record.action != PlanAction::Return
             || !matches!(
@@ -304,14 +308,22 @@ impl StorageService {
     }
 
     async fn export_and_verify(&self, record: &mut OperationRecord) -> Result<(), StorageError> {
-        let run_id = record
-            .run_id
-            .ok_or(StorageError(BlockerCode::OperationConflict))?;
-        let source = self.return_source(record)?;
+        let run_id = match record.run_id {
+            Some(run_id) => run_id,
+            None => return Err(self.fail(record, BlockerCode::OperationConflict)),
+        };
+        let source = match self.return_source(record) {
+            Ok(source) => source,
+            Err(error) => return Err(self.fail(record, error.0)),
+        };
         let staged_home = self.staged_home(record.operation_id);
-        std::fs::create_dir_all(&staged_home).map_err(internal)?;
-        let config = self.staged_config(&staged_home)?;
-        self.save(record, OperationState::Copying)?;
+        if std::fs::create_dir_all(&staged_home).is_err() {
+            return Err(self.fail(record, BlockerCode::StagingFailed));
+        }
+        let config = match self.staged_config(&staged_home) {
+            Ok(config) => config,
+            Err(error) => return Err(self.fail(record, error.0)),
+        };
         let storage = match self.connect().await {
             Ok(storage) => storage,
             Err(error) => return Err(self.fail(record, error.0)),
@@ -329,6 +341,12 @@ impl StorageService {
                 return Err(self.fail(record, BlockerCode::StagingFailed));
             }
         };
+        // Once Copying is durable even a lost export acknowledgement requires remote proof.
+        if let Err(error) = self.save(record, OperationState::Copying) {
+            target.close().await;
+            storage.close().await;
+            return Err(error);
+        }
         let exporter = Migrator::new(self.staged_source(config), storage.pool().clone());
         let summary = match exporter.export_owned(&target, run_id, source).await {
             Ok(summary) => summary,
@@ -602,6 +620,21 @@ impl StorageService {
         let run_id = record
             .run_id
             .ok_or(StorageError(BlockerCode::OperationConflict))?;
+        if record.return_source.is_none() {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        if record.return_unstarted()
+            && !read_cutover(&self.inputs.codex_home)
+                .map_err(internal)?
+                .is_some_and(|intent| intent.run_id == run_id)
+            && !read_plan(&self.inputs.codex_home)
+                .map_err(internal)?
+                .is_some_and(|plan| plan.run_id == run_id)
+        {
+            record.blocker = None;
+            self.save(&mut record, OperationState::Cancelled)?;
+            return Ok(record);
+        }
         let source = self.return_source(&record)?;
         let staged_home = self.staged_home(record.operation_id);
         let config = self.staged_config(&staged_home)?;
