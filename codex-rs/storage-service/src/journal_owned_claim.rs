@@ -29,7 +29,7 @@ pub(super) struct ClaimInner {
     lease: Arc<namespace::Namespace>,
     scratch: Arc<ScratchAdmission>,
     lock_name: OsString,
-    file: std::fs::File,
+    lock: JournalLock,
     original: OperationRecord,
     encoded_bytes: usize,
 }
@@ -44,7 +44,7 @@ impl ClaimInner {
         self.revalidate_admitted()
     }
     fn revalidate_admitted(&self) -> io::Result<()> {
-        self.lease.verify_file(&self.lock_name, &self.file)?;
+        self.lease.verify_file(&self.lock_name, &self.lock.0)?;
         let name = format!("{}.json", self.original.operation_id);
         let mut file = self.lease.open_regular(OsStr::new(&name), libc::O_RDONLY)?;
         let before = file.metadata()?;
@@ -73,12 +73,12 @@ impl ClaimInner {
             || current.action != self.original.action
             || current.plan_digest != self.original.plan_digest
             || current.run_id != self.original.run_id
-            || current.return_source != self.original.return_source
+            || current.return_identity() != self.original.return_identity()
             || current.created_at_ms != self.original.created_at_ms
         {
             return Err(invalid_record("claimed record owner tuple changed"));
         }
-        self.lease.verify_file(&self.lock_name, &self.file)
+        self.lease.verify_file(&self.lock_name, &self.lock.0)
     }
 }
 impl Journal {
@@ -106,13 +106,13 @@ impl Journal {
             }
             Err(error) => return Err(error),
         };
-        file.try_lock().map_err(io::Error::other)?;
-        lease.verify_file(&lock_name, &file)?;
+        let lock = JournalLock::acquire(file)?;
+        lease.verify_file(&lock_name, &lock.0)?;
         let inner = Arc::new(ClaimInner {
             lease,
             scratch: Arc::clone(&scratch),
             lock_name,
-            file,
+            lock,
             original,
             encoded_bytes,
         });
@@ -305,6 +305,7 @@ mod tests {
                         dataset_id: Uuid::new_v4(),
                         generation: 2,
                         destination: "foreign destination".into(),
+                        failed_before_export: false,
                     })
                 }
             }
