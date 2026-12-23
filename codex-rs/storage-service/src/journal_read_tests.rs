@@ -109,13 +109,9 @@ fn checked_entry_limit_accepts_boundary_and_refuses_next_without_omission() {
     assert!(journal.list_checked().unwrap().is_empty());
     let extra = journal.directory.join("over-boundary.lock");
     std::fs::File::create(&extra).unwrap();
-    assert!(
-        journal
-            .list_checked()
-            .unwrap_err()
-            .to_string()
-            .contains("entry limit")
-    );
+    let error = journal.list_checked().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("entry limit"));
     assert!(extra.exists());
     assert_eq!(
         std::fs::read_dir(&journal.directory).unwrap().count(),

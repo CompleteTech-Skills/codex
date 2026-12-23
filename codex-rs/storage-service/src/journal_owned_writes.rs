@@ -10,7 +10,13 @@ impl Journal {
             .lock()
             .map_err(|_| invalid_record("journal namespace binding poisoned"))?;
         if let Some(lease) = &*binding {
-            lease.revalidate()?;
+            lease.revalidate().map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    invalid_record("bound journal namespace disappeared")
+                } else {
+                    error
+                }
+            })?;
             return Ok(Arc::clone(lease));
         }
         let lease = Arc::new(namespace::Namespace::acquire(&self.directory, create)?);
@@ -60,8 +66,9 @@ impl Journal {
         // parent sync, final identity check or observer acknowledgment.
         let locked_original = JournalLock::acquire(original)?;
         let original = &locked_original.0;
-        let (current, _) = read_open_record(
-            &self.path(record.operation_id),
+        let (current, _) = self.read_owned_record(
+            &lease,
+            OsStr::new(&target),
             record.operation_id,
             original.try_clone()?,
             RECORD_BYTE_LIMIT,
@@ -111,8 +118,7 @@ impl Journal {
         let prefix = format!("{}.", record.operation_id);
         let mut remaining = JOURNAL_BYTE_LIMIT;
         // A failed attempt at the entry limit can leave one extra temporary.
-        for entry in std::fs::read_dir(&self.directory)?.take(RECORD_COUNT_LIMIT + 1) {
-            let name = entry?.file_name();
+        for name in lease.entries(RECORD_COUNT_LIMIT + 1, ListingMode::Display)? {
             let Some(nonce) = name
                 .to_str()
                 .and_then(|s| s.strip_prefix(&prefix))
