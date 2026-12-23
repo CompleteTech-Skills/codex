@@ -34,6 +34,7 @@ impl Journal {
         if record.operation_id != expected {
             return Err(invalid_record("operation record identity"));
         }
+        self.admit_read(&record)?;
         Ok((record, bytes.len()))
     }
     pub(super) fn read_owned(&self, operation_id: Uuid) -> io::Result<Option<OperationRecord>> {
@@ -48,6 +49,9 @@ impl Journal {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 lease.revalidate()?;
+                if self.active_claim(operation_id)?.is_some() {
+                    return Err(invalid_record("claimed record disappeared"));
+                }
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -165,6 +169,27 @@ mod tests {
         assert!(journal.list_checked().is_err());
         assert!(journal.list().is_empty()); // Display only; never an idle authority receipt.
         assert_eq!(Journal::new(&home).read(value.operation_id).unwrap(), None);
+    }
+    #[test]
+    fn claimed_read_refuses_a_different_owner_after_initial_validation() {
+        let home = tempfile::tempdir().unwrap();
+        let journal = Journal::new(home.path());
+        let mut value = record();
+        value.run_id = Some(Uuid::new_v4());
+        journal.create(&value).unwrap();
+        let claim = journal.claim_return(value.operation_id).unwrap();
+        let lease = journal.owned_namespace(false).unwrap();
+        let path = journal.path(value.operation_id);
+        let name = path.file_name().unwrap();
+        claim.revalidate().unwrap();
+        let held = lease.open_regular(name, libc::O_RDONLY).unwrap();
+        // Change the tuple in place, keeping the original file identity intact.
+        value.run_id = Some(Uuid::new_v4());
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = journal
+            .read_owned_record(&lease, name, value.operation_id, held, RECORD_BYTE_LIMIT)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
     #[test]
     fn retained_descriptor_replacement_cannot_adopt_foreign_record() {

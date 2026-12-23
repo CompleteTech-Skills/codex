@@ -361,9 +361,15 @@ impl Journal {
     #[cfg(test)]
     fn crash_boundary(&self, phase: &'static str, after: bool) -> io::Result<()> {
         if let Some(probe) = &self.sync_probe {
-            let probe = probe
+            let mut probe = probe
                 .lock()
                 .map_err(|_| io::Error::other("sync probe poisoned"))?;
+            if after
+                && phase == "update-file"
+                && let Some((replacement, lock)) = probe.replace_lock_after_sync.take()
+            {
+                std::fs::rename(replacement, lock)?;
+            }
             if let Some((expected, expected_after, witness)) = &probe.crash
                 && *expected == phase
                 && *expected_after == after
@@ -387,6 +393,7 @@ struct SyncProbe {
     fail: Option<&'static str>,
     events: Vec<(&'static str, PathBuf)>,
     crash: Option<(&'static str, bool, PathBuf)>,
+    replace_lock_after_sync: Option<(PathBuf, PathBuf)>,
 }
 
 #[cfg(all(not(windows), any(not(unix), test)))]

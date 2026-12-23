@@ -88,6 +88,8 @@ impl Journal {
             &encoded,
             "update-file",
         )?;
+        // The lock or the current owner tuple may have changed during the sync.
+        self.admit_candidate(record)?;
         lease.verify_file(OsStr::new(&target), &original)?;
         lease.rename(OsStr::new(&temporary), &file, OsStr::new(&target))?;
         self.sync(lease.leaf()?, &self.directory, "journal-parent")?;

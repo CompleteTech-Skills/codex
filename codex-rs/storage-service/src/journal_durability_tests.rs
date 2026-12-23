@@ -85,6 +85,26 @@ fn create_file_and_parent_failures_never_announce_success() {
     }
 }
 #[test]
+fn losing_the_claim_during_update_sync_prevents_publication() {
+    let home = tempfile::tempdir().unwrap();
+    let (journal, probe, seen) = fixture(home.path());
+    let planned = record(OperationState::Planned);
+    journal.create(&planned).unwrap();
+    let claim = journal.claim_return(planned.operation_id).unwrap();
+    let path = journal.path(planned.operation_id);
+    let before = std::fs::read(&path).unwrap();
+    let lock = path.with_extension("lock");
+    let replacement = home.path().join("replacement");
+    std::fs::write(&replacement, b"replacement lock").unwrap();
+    probe.lock().unwrap().replace_lock_after_sync = Some((replacement, lock.clone()));
+
+    assert!(journal.update(&record(OperationState::Ready)).is_err());
+    assert_eq!(std::fs::read(lock).unwrap(), b"replacement lock");
+    assert!(claim.revalidate().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(*seen.lock().unwrap(), vec![planned]);
+}
+#[test]
 fn update_failure_preserves_old_before_rename_and_visible_new_after_rename_without_ack() {
     for phase in ["update-file", "journal-parent"] {
         let home = tempfile::tempdir().unwrap();
