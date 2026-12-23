@@ -37,15 +37,16 @@ impl Journal {
         }
         lease.revalidate()?;
         let name = format!("{}.json", record.operation_id);
-        let mut file = lease.open_regular(
+        let file = lease.open_regular(
             OsStr::new(&name),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )?;
-        file.try_lock().map_err(io::Error::other)?;
+        let mut locked = JournalLock::acquire(file)?;
+        let file = &mut locked.0;
         file.write_all(&encoded)?;
-        self.sync_owned(&lease, OsStr::new(&name), &file, "record-file")?;
+        self.sync_owned(&lease, OsStr::new(&name), file, "record-file")?;
         self.sync(lease.leaf()?, &self.directory, "journal-parent")?;
-        lease.verify_file(OsStr::new(&name), &file)?;
+        lease.verify_file(OsStr::new(&name), file)?;
         self.notify(record);
         Ok(())
     }
@@ -57,35 +58,45 @@ impl Journal {
         // The old inode excludes competing replacements until rename. Lock the
         // new inode before publication too, so a fresh open cannot race the
         // parent sync, final identity check or observer acknowledgment.
-        original.try_lock().map_err(io::Error::other)?;
+        let locked_original = JournalLock::acquire(original)?;
+        let original = &locked_original.0;
         let (current, _) = read_open_record(
             &self.path(record.operation_id),
             record.operation_id,
             original.try_clone()?,
             RECORD_BYTE_LIMIT,
         )?;
-        lease.verify_file(OsStr::new(&target), &original)?;
+        lease.verify_file(OsStr::new(&target), original)?;
         if !same_owner(&current, record) {
             return Err(invalid_record("operation record owner changed"));
         }
+        if record
+            .return_source
+            .as_ref()
+            .is_some_and(|source| source.failed_before_export)
+            && !(current.return_unstarted() && record.return_unstarted())
+        {
+            return Err(invalid_record("export admission cannot be undone"));
+        }
         self.reclaim_abandoned_updates(&lease, record)?;
         let temporary = format!("{}.{}.json.tmp", record.operation_id, Uuid::new_v4());
-        let mut file = lease.open_regular(
+        let file = lease.open_regular(
             OsStr::new(&temporary),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )?;
-        file.try_lock().map_err(io::Error::other)?;
+        let mut locked = JournalLock::acquire(file)?;
+        let file = &mut locked.0;
         if let Err(error) = file.write_all(&encoded) {
             // A short write cannot be decoded on retry. The creating writer
             // still holds the descriptor needed to remove its own partial file.
-            lease.remove_temporary(OsStr::new(&temporary), &file)?;
+            lease.remove_temporary(OsStr::new(&temporary), file)?;
             return Err(error);
         }
-        self.sync_owned(&lease, OsStr::new(&temporary), &file, "update-file")?;
-        lease.verify_file(OsStr::new(&target), &original)?;
-        lease.rename(OsStr::new(&temporary), &file, OsStr::new(&target))?;
+        self.sync_owned(&lease, OsStr::new(&temporary), file, "update-file")?;
+        lease.verify_file(OsStr::new(&target), original)?;
+        lease.rename(OsStr::new(&temporary), file, OsStr::new(&target))?;
         self.sync(lease.leaf()?, &self.directory, "journal-parent")?;
-        lease.verify_file(OsStr::new(&target), &file)?;
+        lease.verify_file(OsStr::new(&target), file)?;
         self.notify(record);
         Ok(())
     }
@@ -117,15 +128,16 @@ impl Journal {
             let Ok(file) = lease.open_regular(&name, libc::O_RDONLY) else {
                 continue;
             };
-            if file.try_lock().is_err() {
+            let Ok(locked) = JournalLock::acquire(file) else {
                 continue;
-            }
+            };
+            let file = &locked.0;
             let before = file.metadata()?;
             if before.len() > remaining.min(RECORD_BYTE_LIMIT) as u64 {
                 continue;
             }
             let mut bytes = Vec::new();
-            (&file).take(before.len()).read_to_end(&mut bytes)?;
+            file.take(before.len()).read_to_end(&mut bytes)?;
             remaining -= bytes.len();
             let after = file.metadata()?;
             if bytes.len() as u64 != before.len()
@@ -138,7 +150,7 @@ impl Journal {
                 continue;
             };
             if same_owner(&staged, record) && staged.run_id == record.run_id {
-                lease.remove_temporary(&name, &file)?;
+                lease.remove_temporary(&name, file)?;
             }
         }
         Ok(())
@@ -150,7 +162,7 @@ fn same_owner(current: &OperationRecord, next: &OperationRecord) -> bool {
         && current.created_at_ms == next.created_at_ms
         && current.action == next.action
         && current.plan_digest == next.plan_digest
-        && current.return_source == next.return_source
+        && current.return_identity() == next.return_identity()
         // Forward migrations acquire their run id after the initial import.
         && (current.run_id == next.run_id
             || (current.action == PlanAction::Migrate && current.run_id.is_none()))

@@ -1,4 +1,7 @@
 use super::*;
+use codex_keyring_store::tests::MockKeyringStore;
+use codex_state::SqliteConfig;
+use codex_utils_absolute_path::test_support::PathExt;
 use std::sync::Arc;
 use std::sync::Mutex;
 fn record(state: OperationState) -> OperationRecord {
@@ -12,6 +15,7 @@ fn record(state: OperationState) -> OperationRecord {
             dataset_id: Uuid::from_u128(101),
             generation: 2,
             destination: "fixture".into(),
+            failed_before_export: false,
         }),
         created_at_ms: 1,
         updated_at_ms: 2,
@@ -117,10 +121,57 @@ fn update_failure_preserves_old_before_rename_and_visible_new_after_rename_witho
         );
         journal.update(&ready).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![ready.clone()]);
+        assert_eq!(Journal::new(home.path()).list(), vec![ready.clone()]);
         assert_eq!(
-            Journal::new(home.path()).list_checked().unwrap(),
+            Journal::new(home.path())
+                .list_checked()
+                .expect("fresh recovered"),
             vec![ready]
         );
+    }
+}
+
+#[tokio::test]
+async fn terminal_service_retries_require_parent_sync_after_restart() {
+    for state in [OperationState::Active, OperationState::Cancelled] {
+        let home = tempfile::tempdir().unwrap();
+        let expected = record(state);
+        let id = expected.operation_id;
+        {
+            let (writer, probe, _) = fixture(home.path());
+            writer.create(&record(OperationState::Committing)).unwrap();
+            probe.lock().unwrap().fail = Some("journal-parent");
+            assert!(writer.update(&expected).is_err());
+            assert_eq!(writer.read(id).unwrap(), Some(expected.clone()));
+        }
+
+        let mut service = crate::StorageService::new(crate::StorageServiceInputs {
+            codex_home: home.path().to_path_buf(),
+            sqlite: SqliteConfig::new_for_testing(home.path().abs()),
+            candidate: None,
+            default_model_provider_id: "test".into(),
+            host_label: "test".into(),
+            keyring: Arc::new(MockKeyringStore::default()),
+        });
+        let (journal, probe, seen) = fixture(home.path());
+        service.journal = journal;
+        probe.lock().unwrap().fail = Some("journal-parent");
+        for result in [
+            Err(crate::StorageError(BlockerCode::Internal)),
+            Ok(expected),
+        ] {
+            let actual = if state == OperationState::Active {
+                service.activate(id).await
+            } else {
+                service.cancel(id).await
+            };
+            assert_eq!(actual, result);
+        }
+        assert_eq!(
+            probe.lock().unwrap().events,
+            vec![("journal-parent", home.path().join(DIRECTORY)); 2]
+        );
+        assert!(seen.lock().unwrap().is_empty());
     }
 }
 
@@ -184,6 +235,22 @@ fn retry_preserves_untrusted_or_busy_temporary_entries() {
 }
 
 #[test]
+fn an_inherited_descriptor_cannot_extend_a_completed_write_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("record");
+    let writer = JournalLock::acquire(std::fs::File::create(&path).unwrap()).unwrap();
+    let inherited = writer.0.try_clone().unwrap();
+    let next = std::fs::File::open(&path).unwrap();
+    assert!(matches!(
+        next.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(writer);
+    next.try_lock().unwrap();
+    drop(inherited);
+}
+
+#[test]
 fn both_record_inodes_exclude_other_writers_until_acknowledgment() {
     let home = tempfile::tempdir().unwrap();
     let journal = Journal::new(home.path());
@@ -195,6 +262,7 @@ fn both_record_inodes_exclude_other_writers_until_acknowledgment() {
     assert!(journal.update(&ready).is_err());
     assert_eq!(journal.read(planned.operation_id).unwrap(), Some(planned));
     assert_eq!(std::fs::read_dir(&journal.directory).unwrap().count(), 1);
+    old.unlock().unwrap();
     drop(old);
 
     // A fresh handle opened by the observer sees the replacement after rename.
@@ -221,6 +289,30 @@ fn replacement_rejects_a_different_export_owner_for_the_same_operation_id() {
     other.run_id = Some(Uuid::new_v4());
     assert!(journal.update(&other).is_err());
     assert_eq!(journal.list_checked().unwrap(), vec![planned]);
+}
+
+#[test]
+fn setup_evidence_can_change_without_allowing_a_new_source_or_erasing_an_export() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = Journal::new(home.path());
+    let mut value = record(OperationState::Planned);
+    journal.create(&value).unwrap();
+    value.transition_to(OperationState::Failed);
+    assert!(value.return_unstarted());
+    journal.update(&value).unwrap();
+    let mut changed = value.clone();
+    changed
+        .return_source
+        .as_mut()
+        .unwrap()
+        .destination
+        .push_str("-different");
+    assert!(journal.update(&changed).is_err());
+    let mut copying = value.clone();
+    copying.transition_to(OperationState::Copying);
+    journal.update(&copying).unwrap();
+    assert!(journal.update(&value).is_err());
+    assert_eq!(journal.read(value.operation_id).unwrap(), Some(copying));
 }
 
 #[test]

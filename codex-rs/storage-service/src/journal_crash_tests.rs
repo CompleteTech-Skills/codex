@@ -17,6 +17,7 @@ fn record(state: OperationState) -> OperationRecord {
             dataset_id: Uuid::from_u128(101),
             generation: 2,
             destination: "fixture".into(),
+            failed_before_export: false,
         }),
         created_at_ms: 1,
         updated_at_ms: 2,
@@ -144,9 +145,20 @@ fn subprocess_crash_preserves_exact_single_owner_without_success_observer() {
                     .as_ref(),
                 Some(expected)
             );
+            assert_eq!(fresh.list(), vec![expected.clone()]);
             assert_eq!(
                 fresh.list_checked().expect("single exact owner"),
                 vec![expected.clone()]
+            );
+            assert_eq!(
+                std::fs::read_dir(&fresh.directory)
+                    .expect("journal entries")
+                    .count(),
+                if mode == "update" && phase == "update-file" {
+                    2
+                } else {
+                    1
+                }
             );
             assert_eq!(
                 std::fs::read_dir(&fresh.directory)
@@ -163,6 +175,7 @@ fn subprocess_crash_preserves_exact_single_owner_without_success_observer() {
                 "create cannot mint a second owner"
             );
             fresh.update(&ready).expect("same-owner recovery update");
+            assert_eq!(Journal::new(home.path()).list(), vec![ready.clone()]);
             assert_eq!(std::fs::read_dir(&fresh.directory).unwrap().count(), 1);
             assert_eq!(
                 Journal::new(home.path())
