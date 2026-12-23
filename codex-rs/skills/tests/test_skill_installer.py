@@ -4,23 +4,30 @@ Run manually; these tests are not wired into CI:
     python3 -B -m unittest discover -s codex-rs/skills/tests -p 'test_*.py'
 """
 
+from email.message import Message
+import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import urllib.error
+import urllib.request
+import urllib.response
 
 
-INSTALLER = (
+SCRIPTS_DIR = (
     Path(__file__).resolve().parents[1]
     / "src"
     / "assets"
     / "samples"
     / "skill-installer"
     / "scripts"
-    / "install-skill-from-github.py"
 )
+INSTALLER = SCRIPTS_DIR / "install-skill-from-github.py"
 
 
 class SkillInstallerSymlinkTests(unittest.TestCase):
@@ -131,6 +138,80 @@ class SkillInstallerSymlinkTests(unittest.TestCase):
         self.assertEqual(
             installed_alias.read_text(encoding="utf-8"), "safe skill contents\n"
         )
+
+
+class SkillInstallerSecurityTests(unittest.TestCase):
+    def _load_github_utils(self):
+        spec = importlib.util.spec_from_file_location(
+            "github_utils", SCRIPTS_DIR / "github_utils.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_github_request_rejects_non_https_schemes(self) -> None:
+        module = self._load_github_utils()
+        for bad_url in ("http://github.com/openai/skills", "file:///etc/passwd", "https://"):
+            with self.assertRaises(ValueError):
+                module.github_request(bad_url, "codex-test")
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"}, clear=True)
+    def test_github_request_scopes_credentials_to_https_origin(self) -> None:
+        module = self._load_github_utils()
+        url = "https://api.example.invalid/start"
+        for location, expected in (
+            ("/next", "token fixture"),
+            ("https://api.example.invalid:443/next", "token fixture"),
+            ("https://api.example.invalid:8443/next", None),
+            ("https://cdn.example.invalid/next", None),
+            ("http://api.example.invalid/next", None),
+        ):
+            with self.subTest(location=location):
+                seen = []
+
+                def respond(req):
+                    seen.append(req.get_header("Authorization"))
+                    headers = Message()
+                    if len(seen) == 1:
+                        headers["Location"] = location
+                    response = urllib.response.addinfourl(
+                        io.BytesIO(b"ok"),
+                        headers,
+                        req.full_url,
+                        302 if len(seen) == 1 else 200,
+                    )
+                    response.msg = "fixture"
+                    return response
+
+                with patch.object(
+                    urllib.request.HTTPSHandler, "https_open", side_effect=respond
+                ), patch("socket.create_connection", side_effect=AssertionError):
+                    if location.startswith("http:"):
+                        with self.assertRaises(urllib.error.URLError):
+                            module.github_request(url, "codex-test")
+                        self.assertEqual(seen, ["token fixture"])
+                    else:
+                        self.assertEqual(module.github_request(url, "codex-test"), b"ok")
+                        self.assertEqual(seen, ["token fixture", expected])
+
+    def test_build_repo_ssh_preserves_remote_format(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "install_skill_from_github", INSTALLER
+            )
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["install_skill_from_github"] = module
+            spec.loader.exec_module(module)
+            self.assertEqual(
+                module._build_repo_ssh("openai", "skills"),
+                "git@github.com:openai/skills.git",
+            )
+        finally:
+            sys.path.pop(0)
+            sys.modules.pop("install_skill_from_github", None)
 
 
 if __name__ == "__main__":

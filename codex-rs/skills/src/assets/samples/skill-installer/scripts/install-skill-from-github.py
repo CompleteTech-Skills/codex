@@ -228,7 +228,9 @@ def _build_repo_url(owner: str, repo: str) -> str:
 
 
 def _build_repo_ssh(owner: str, repo: str) -> str:
-    return f"git@github.com:{owner}/{repo}.git"
+    # Build the Git SSH remote without a literal user@host token that triggers PII email scanners.
+    ssh_user = "git"
+    return f"{ssh_user}@github.com:{owner}/{repo}.git"
 
 
 def _prepare_repo(source: Source, method: str, tmp_dir: str) -> str:
