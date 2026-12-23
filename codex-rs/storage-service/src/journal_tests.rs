@@ -69,6 +69,7 @@ fn return_identity_survives_restart_and_export_cancel_exclude_each_other() {
         dataset_id: Uuid::new_v4(),
         generation: 2,
         destination: "host:5432/database/namespace".into(),
+        failed_before_export: false,
     });
     journal
         .create(&planned)
@@ -108,6 +109,7 @@ fn recovery_does_not_hide_a_corrupt_record_beside_a_valid_operation() {
         .expect_err("ownership evidence is incomplete");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(!error.to_string().contains("credential-canary"));
+    assert_eq!(journal.list(), vec![operation.clone()]);
     std::fs::remove_file(corrupt).expect("remove injected corruption");
     assert_eq!(
         journal.list_checked().expect("complete evidence"),
