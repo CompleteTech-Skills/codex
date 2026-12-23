@@ -475,7 +475,7 @@ impl StorageService {
             storage.close().await;
             let remote = remote.map_err(|error| StorageError(error.into()))?;
             let Some(owner) = recovery_owner(
-                self.journal.list(),
+                self.journal.list_checked().map_err(internal)?,
                 remote.run_id,
                 intent.map(|intent| intent.run_id),
             )?
@@ -522,7 +522,8 @@ impl StorageService {
         };
         let owners: Vec<_> = self
             .journal
-            .list()
+            .list_checked()
+            .map_err(internal)?
             .into_iter()
             .filter(|record| {
                 record.action == PlanAction::Return
@@ -653,7 +654,11 @@ impl StorageService {
             {
                 return Err(StorageError(BlockerCode::OperationConflict));
             }
-            if intent.is_some() {
+            if intent.is_some()
+                || read_plan(&self.inputs.codex_home)
+                    .map_err(internal)?
+                    .is_some()
+            {
                 self.check_return_intent(&record)?;
                 returning
                     .abort()

@@ -327,13 +327,14 @@ impl StorageService {
     /// Settle an interrupted cutover from the evidence on both sides and bring the records in
     /// line with the outcome.
     pub async fn recover(&self) -> Result<RecoveryReport, StorageError> {
+        let records = self.journal.list_checked().map_err(internal)?;
         let intent = read_cutover(&self.inputs.codex_home).map_err(internal)?;
         let returning = read_plan(&self.inputs.codex_home)
             .map_err(internal)?
             .is_some()
             || match &intent {
                 Some(intent) => intent.target == ActiveBackend::Local,
-                None => self.journal.list().iter().any(recoverable_return),
+                None => records.iter().any(recoverable_return),
             };
         if returning {
             return self.recover_return().await;
@@ -344,13 +345,19 @@ impl StorageService {
         storage.close().await;
         let outcome = outcome.map_err(|error| StorageError(error.into()))?;
         let mut touched = Vec::new();
-        for mut record in self.journal.list().into_iter().filter(|record| {
-            record.action == PlanAction::Migrate
-                && record.state == OperationState::Committing
-                && intent
-                    .as_ref()
-                    .is_some_and(|intent| record.run_id == Some(intent.run_id))
-        }) {
+        for mut record in self
+            .journal
+            .list_checked()
+            .map_err(internal)?
+            .into_iter()
+            .filter(|record| {
+                record.action == PlanAction::Migrate
+                    && record.state == OperationState::Committing
+                    && intent
+                        .as_ref()
+                        .is_some_and(|intent| record.run_id == Some(intent.run_id))
+            })
+        {
             match outcome {
                 RecoveryOutcome::RolledForward { .. } => {
                     record.blocker = None;

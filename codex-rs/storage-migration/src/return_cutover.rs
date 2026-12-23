@@ -31,6 +31,23 @@ fn authority(error: codex_storage_authority::AuthorityError) -> CutoverError {
     CutoverError::Authority(error.to_string())
 }
 
+/// SQL recovery can span multiple transactions. Recheck the local evidence immediately
+/// before removal. Loading authority also refuses a newly recorded cutover intent.
+fn discard_unchanged_plan(
+    home: &std::path::Path,
+    expected_authority: &LocalAuthority,
+    expected_plan: &install::InstallPlan,
+) -> Result<(), MigrationError> {
+    let current = codex_storage_authority::load_authority(home)
+        .map_err(|error| MigrationError::Staging(error.to_string()))?;
+    let plan =
+        install::read_plan(home).map_err(|error| MigrationError::Staging(error.to_string()))?;
+    if &current != expected_authority || plan.as_ref() != Some(expected_plan) {
+        return Err(MigrationError::TargetBusy);
+    }
+    install::discard_plan(home).map_err(|error| MigrationError::Staging(error.to_string()))
+}
+
 /// The return of one home from one retired dataset.
 pub struct ReturnCutover {
     home: PathBuf,
@@ -204,9 +221,48 @@ impl ReturnCutover {
     /// Settle an interrupted return from the evidence on both sides.
     pub async fn recover(&self) -> Result<RecoveryOutcome, CutoverError> {
         let Some(intent) = read_cutover(&self.home).map_err(authority)? else {
-            // A plan without an intent belongs to a return that already completed.
-            install::discard_plan(&self.home).map_err(io_error)?;
-            return Ok(RecoveryOutcome::Idle);
+            let Some(plan) = install::read_plan(&self.home).map_err(io_error)? else {
+                return Ok(RecoveryOutcome::Idle);
+            };
+            install::validate_plan_identity(&self.home, &self.staged_home, plan.run_id, &plan)
+                .map_err(|_| CutoverError::Conflict)?;
+            let local = codex_storage_authority::authority_state(&self.home).map_err(authority)?;
+            let remote = self.migrator.activation_state().await?;
+            match local {
+                codex_storage_authority::AuthorityState::Local(local) => {
+                    let generation = i64::try_from(local.identity.generation)
+                        .map_err(|_| CutoverError::Conflict)?;
+                    if !remote.retired
+                        || remote.run_id != Some(plan.run_id)
+                        || remote.dataset_id != Some(local.identity.dataset_id)
+                        || remote.generation != generation
+                    {
+                        return Err(CutoverError::Conflict);
+                    }
+                    discard_unchanged_plan(&self.home, &local, &plan)?;
+                    return Ok(RecoveryOutcome::RolledForward {
+                        generation: local.identity.generation,
+                    });
+                }
+                codex_storage_authority::AuthorityState::Remote(local) => {
+                    let generation = i64::try_from(local.identity.generation)
+                        .map_err(|_| CutoverError::Conflict)?;
+                    // The plan is the last evidence of cancellation. Only clear it after
+                    // the exact export is durably abandoned and rechecked under lock.
+                    return self
+                        .rollback_export(
+                            &remote,
+                            plan.run_id,
+                            ActivationTarget {
+                                dataset_id: local.identity.dataset_id,
+                                generation,
+                            },
+                            || discard_unchanged_plan(&self.home, &local, &plan),
+                        )
+                        .await;
+                }
+                _ => return Err(CutoverError::Conflict),
+            }
         };
         if intent.target != ActiveBackend::Local {
             return Err(CutoverError::Conflict);
@@ -234,9 +290,6 @@ impl ReturnCutover {
             dataset_id: intent.dataset_id,
             generation: from_generation,
         };
-        let held = remote
-            .rollback_holder(intent.run_id, source)
-            .ok_or(CutoverError::Conflict)?;
         let plan = install::read_plan(&self.home).map_err(io_error)?;
         if let Some(plan) = &plan {
             install::validate_plan_identity(&self.home, &self.staged_home, intent.run_id, plan)
@@ -255,14 +308,30 @@ impl ReturnCutover {
             }
             Ok(())
         };
-        if held == intent.run_id {
+        self.rollback_export(&remote, intent.run_id, source, cleanup)
+            .await
+    }
+
+    // The intent may have been removed before a crash left the plan behind.
+    // Either set of local markers requires the same remote proof.
+    async fn rollback_export(
+        &self,
+        remote: &crate::ActivationState,
+        run_id: Uuid,
+        source: ActivationTarget,
+        cleanup: impl FnOnce() -> Result<(), MigrationError>,
+    ) -> Result<RecoveryOutcome, CutoverError> {
+        let held = remote
+            .rollback_holder(run_id, source)
+            .ok_or(CutoverError::Conflict)?;
+        if held == run_id {
             self.migrator
-                .abandon_export_after(intent.run_id, source, false, cleanup)
+                .abandon_export_after(run_id, source, false, cleanup)
                 .await?;
         } else {
             // A newer run is never ours to abandon, even on the same generation.
             self.migrator
-                .cleanup_superseded_export(intent.run_id, held, source, &self.staged_home, cleanup)
+                .cleanup_superseded_export(run_id, held, source, &self.staged_home, cleanup)
                 .await?;
         }
         Ok(RecoveryOutcome::RolledBack)
@@ -270,15 +339,48 @@ impl ReturnCutover {
 
     /// Cancel before the dataset was retired. Afterwards the return can only finish.
     pub async fn abort(&self) -> Result<RecoveryOutcome, CutoverError> {
-        let Some(intent) = read_cutover(&self.home).map_err(authority)? else {
-            return Ok(RecoveryOutcome::Idle);
-        };
         match self.recover().await? {
             RecoveryOutcome::RolledForward { .. } => Err(CutoverError::AlreadyActivated),
-            outcome @ (RecoveryOutcome::RolledBack | RecoveryOutcome::Idle) => {
-                let _ = intent;
-                Ok(outcome)
-            }
+            outcome @ (RecoveryOutcome::RolledBack | RecoveryOutcome::Idle) => Ok(outcome),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_only_cleanup_requires_unchanged_local_evidence() {
+        let directory = tempfile::tempdir().expect("home");
+        let home = directory.path();
+        let local = codex_storage_authority::attach_remote_dataset(home, Uuid::new_v4(), 2)
+            .expect("remote authority");
+        let staging = home.join("staging");
+        std::fs::create_dir(&staging).expect("staging");
+        let plan = install::plan_install(home, &staging, Uuid::new_v4()).expect("plan");
+        let intent = begin_cutover(home, Uuid::new_v4(), ActiveBackend::Local).expect("new intent");
+        assert!(discard_unchanged_plan(home, &local, &plan).is_err());
+        assert_eq!(read_cutover(home).expect("intent"), Some(intent.clone()));
+        abandon_cutover(home, &intent).expect("settle intent");
+
+        let mut stale_authority = local.clone();
+        stale_authority.identity.generation += 1;
+        let mut stale_plan = plan.clone();
+        stale_plan.run_id = Uuid::new_v4();
+        assert!(matches!(
+            discard_unchanged_plan(home, &stale_authority, &plan),
+            Err(MigrationError::TargetBusy)
+        ));
+        assert!(matches!(
+            discard_unchanged_plan(home, &local, &stale_plan),
+            Err(MigrationError::TargetBusy)
+        ));
+        assert_eq!(
+            install::read_plan(home).expect("preserved"),
+            Some(plan.clone())
+        );
+        discard_unchanged_plan(home, &local, &plan).expect("exact markers");
+        assert!(install::read_plan(home).expect("removed").is_none());
     }
 }
