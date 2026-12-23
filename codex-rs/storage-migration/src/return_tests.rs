@@ -105,6 +105,107 @@ async fn dataset_state(pool: &Arc<PostgresPool>, source: &SqliteSource) -> Activ
         .expect("activation state")
 }
 
+#[test]
+fn only_an_open_matching_generation_can_have_a_different_rollback_holder() {
+    let original = Uuid::new_v4();
+    let newer = Uuid::new_v4();
+    let source = ActivationTarget {
+        dataset_id: Uuid::new_v4(),
+        generation: 2,
+    };
+    let mut remote = ActivationState {
+        migrating: true,
+        retired: false,
+        run_id: Some(original),
+        dataset_id: Some(source.dataset_id),
+        generation: source.generation,
+    };
+    assert_eq!(remote.rollback_holder(original, source), Some(original));
+    remote.run_id = Some(newer);
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.migrating = false;
+    assert_eq!(remote.rollback_holder(original, source), Some(newer));
+    remote.retired = true;
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.retired = false;
+    remote.generation += 1;
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.generation = source.generation;
+    remote.dataset_id = Some(Uuid::new_v4());
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.dataset_id = Some(source.dataset_id);
+    remote.run_id = None;
+    assert_eq!(remote.rollback_holder(original, source), None);
+}
+
+async fn abandoned_return_survives_another_export(
+    pool: &Arc<PostgresPool>,
+    source: &SqliteSource,
+    home: &Path,
+) {
+    remote_authority(pool, source, home).await;
+    let (returning, run_id, stage) = staged_return(pool, home, "lost-cleanup", true).await;
+    let intent = returning.prepare(run_id).expect("prepare original");
+    let plan = install::read_plan(home).expect("saved plan").expect("plan");
+    let expected = ActivationTarget {
+        dataset_id: intent.dataset_id,
+        generation: i64::try_from(intent.from_generation).expect("generation"),
+    };
+    let original = Migrator::new(
+        SqliteSource::new(SqliteConfig::new_for_testing(stage.abs())),
+        pool.clone(),
+    );
+    assert!(matches!(
+        original
+            .abandon_export_after(run_id, expected, false, || {
+                Err(MigrationError::Staging("lost local cleanup".into()))
+            })
+            .await,
+        Err(MigrationError::Staging(_))
+    ));
+
+    let other_stage = tempfile::tempdir().expect("another host");
+    let other = Migrator::new(
+        SqliteSource::new(SqliteConfig::new_for_testing(other_stage.path().abs())),
+        pool.clone(),
+    );
+    let fingerprint = other.source.fingerprint().await.expect("other fingerprint");
+    let (newer, _) = other
+        .begin(&fingerprint, "export", Some(Uuid::new_v4()), Some(expected))
+        .await
+        .expect("other host can claim the reopened dataset");
+    assert!(matches!(
+        returning.recover().await,
+        Err(CutoverError::Conflict)
+    ));
+    assert!(dataset_state(pool, source).await.migrating);
+    other
+        .abandon_export_owned(newer, expected)
+        .await
+        .expect("other host cancels");
+    let reopened = dataset_state(pool, source).await;
+    assert_eq!(reopened.run_id, Some(newer));
+    assert!(!reopened.migrating && !reopened.retired);
+    assert!(matches!(
+        other
+            .cleanup_superseded_export(run_id, newer, expected, other_stage.path(), || {
+                panic!("wrong fingerprint must never trigger local cleanup")
+            })
+            .await,
+        Err(MigrationError::TargetBusy)
+    ));
+    assert_eq!(read_cutover(home).expect("original intent"), Some(intent));
+    assert_eq!(install::read_plan(home).expect("original plan"), Some(plan));
+    assert!(matches!(
+        returning.recover().await,
+        Ok(RecoveryOutcome::RolledBack)
+    ));
+    assert_eq!(read_cutover(home).expect("intent released"), None);
+    assert_eq!(install::read_plan(home).expect("plan released"), None);
+    assert_eq!(backend(home), ActiveBackend::Remote);
+    assert_eq!(dataset_state(pool, source).await, reopened);
+}
+
 async fn completed_finish_is_repeatable(
     pool: &Arc<PostgresPool>,
     source: &SqliteSource,
@@ -588,6 +689,7 @@ pub(super) async fn return_phase(
     );
     assert_eq!(read_cutover(home).expect("intent"), None);
     assert_eq!(backend(home), ActiveBackend::Remote);
+    abandoned_return_survives_another_export(pool, source, home).await;
     completed_finish_is_repeatable(pool, source, home).await;
     reset_target(pool).await;
 }

@@ -227,30 +227,44 @@ impl ReturnCutover {
         }
         let from_generation =
             i64::try_from(intent.from_generation).map_err(|_| CutoverError::Conflict)?;
-        if remote.retired
-            || remote.generation != from_generation
-            || remote.run_id != Some(intent.run_id)
-            || remote.dataset_id != Some(intent.dataset_id)
-        {
+        if intent.from_generation.checked_add(1) != Some(intent.to_generation) {
             return Err(CutoverError::Conflict);
         }
-        // The export only read the dataset while it was closed, so hand it back unchanged.
-        self.migrator
-            .abandon_export_after(
-                intent.run_id,
-                ActivationTarget {
-                    dataset_id: intent.dataset_id,
-                    generation: from_generation,
-                },
-                false,
-                || {
-                    abandon_cutover(&self.home, &intent)
-                        .map_err(|error| MigrationError::Staging(error.to_string()))?;
-                    install::discard_plan(&self.home)
-                        .map_err(|error| MigrationError::Staging(error.to_string()))
-                },
-            )
-            .await?;
+        let source = ActivationTarget {
+            dataset_id: intent.dataset_id,
+            generation: from_generation,
+        };
+        let held = remote
+            .rollback_holder(intent.run_id, source)
+            .ok_or(CutoverError::Conflict)?;
+        let plan = install::read_plan(&self.home).map_err(io_error)?;
+        if let Some(plan) = &plan {
+            install::validate_plan_identity(&self.home, &self.staged_home, intent.run_id, plan)
+                .map_err(|_| CutoverError::Conflict)?;
+        }
+        let cleanup = || {
+            self.ensure_current_intent(Some(&intent))?;
+            self.ensure_current_plan(plan.as_ref())?;
+            abandon_cutover(&self.home, &intent)
+                .map_err(|error| MigrationError::Staging(error.to_string()))?;
+            if plan.is_some() {
+                self.ensure_current_intent(None)?;
+                self.ensure_current_plan(plan.as_ref())?;
+                install::discard_plan(&self.home)
+                    .map_err(|error| MigrationError::Staging(error.to_string()))?;
+            }
+            Ok(())
+        };
+        if held == intent.run_id {
+            self.migrator
+                .abandon_export_after(intent.run_id, source, false, cleanup)
+                .await?;
+        } else {
+            // A newer run is never ours to abandon, even on the same generation.
+            self.migrator
+                .cleanup_superseded_export(intent.run_id, held, source, &self.staged_home, cleanup)
+                .await?;
+        }
         Ok(RecoveryOutcome::RolledBack)
     }
 
