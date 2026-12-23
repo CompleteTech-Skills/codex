@@ -10,6 +10,7 @@ use crate::PlanAction;
 use crate::StorageError;
 use crate::journal::OperationRecord;
 use crate::journal::OperationState;
+use crate::ops_return::recoverable_return;
 use crate::service::StorageService;
 use codex_remote_storage::RemoteStorage;
 use codex_storage_authority::ActiveBackend;
@@ -326,12 +327,14 @@ impl StorageService {
     /// Settle an interrupted cutover from the evidence on both sides and bring the records in
     /// line with the outcome.
     pub async fn recover(&self) -> Result<RecoveryReport, StorageError> {
-        let returning = read_cutover(&self.inputs.codex_home)
+        let intent = read_cutover(&self.inputs.codex_home).map_err(internal)?;
+        let returning = read_plan(&self.inputs.codex_home)
             .map_err(internal)?
-            .is_some_and(|intent| intent.target == ActiveBackend::Local)
-            || read_plan(&self.inputs.codex_home)
-                .map_err(internal)?
-                .is_some();
+            .is_some()
+            || match &intent {
+                Some(intent) => intent.target == ActiveBackend::Local,
+                None => self.journal.list().iter().any(recoverable_return),
+            };
         if returning {
             return self.recover_return().await;
         }
@@ -341,12 +344,13 @@ impl StorageService {
         storage.close().await;
         let outcome = outcome.map_err(|error| StorageError(error.into()))?;
         let mut touched = Vec::new();
-        for mut record in self
-            .journal
-            .list()
-            .into_iter()
-            .filter(|record| record.state == OperationState::Committing)
-        {
+        for mut record in self.journal.list().into_iter().filter(|record| {
+            record.action == PlanAction::Migrate
+                && record.state == OperationState::Committing
+                && intent
+                    .as_ref()
+                    .is_some_and(|intent| record.run_id == Some(intent.run_id))
+        }) {
             match outcome {
                 RecoveryOutcome::RolledForward { .. } => {
                     record.blocker = None;

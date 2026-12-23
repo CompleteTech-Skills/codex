@@ -15,8 +15,12 @@ use crate::ops::RecoveryKind;
 use crate::ops::RecoveryReport;
 use crate::service::StorageService;
 use codex_state::SqliteConfig;
+use codex_storage_authority::AuthorityState;
+use codex_storage_authority::LocalIdentity;
 use codex_storage_authority::read_cutover;
+use codex_storage_migration::ActivationState;
 use codex_storage_migration::ActivationTarget;
+use codex_storage_migration::MigrationError;
 use codex_storage_migration::Migrator;
 use codex_storage_migration::RecoveryOutcome;
 use codex_storage_migration::ReturnCutover;
@@ -34,6 +38,64 @@ fn now_ms() -> i64 {
 
 fn internal<E>(_: E) -> StorageError {
     StorageError(BlockerCode::Internal)
+}
+
+pub(super) fn recoverable_return(record: &OperationRecord) -> bool {
+    record.action == PlanAction::Return
+        && record.run_id.is_some()
+        && matches!(
+            record.state,
+            OperationState::Copying
+                | OperationState::Verifying
+                | OperationState::Failed
+                | OperationState::Committing
+        )
+}
+
+/// A failed request can predate the export that actually closed this dataset.
+/// Only its current run can be resumed or cancelled automatically.
+fn recovery_owner(
+    records: Vec<OperationRecord>,
+    held: Option<Uuid>,
+    intent: Option<Uuid>,
+) -> Result<Option<OperationRecord>, StorageError> {
+    if intent.is_some() && intent != held {
+        return Err(StorageError(BlockerCode::OperationConflict));
+    }
+    let mut owner = None;
+    let mut unresolved = intent.is_some();
+    for record in records.into_iter().filter(recoverable_return) {
+        if record.run_id != held {
+            unresolved |= record.state != OperationState::Failed;
+            continue;
+        }
+        if owner.replace(record).is_some() {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+    }
+    if owner.is_none() && unresolved {
+        return Err(StorageError(BlockerCode::OperationConflict));
+    }
+    Ok(owner)
+}
+
+fn check_completed_return(
+    remote: Result<ActivationState, MigrationError>,
+    run_id: Uuid,
+    source: ActivationTarget,
+    local: &LocalIdentity,
+) -> Result<(), StorageError> {
+    let remote = remote.map_err(|error| StorageError(error.into()))?;
+    if !remote.retired
+        || remote.run_id != Some(run_id)
+        || remote.dataset_id != Some(source.dataset_id)
+        || source.generation.checked_add(1) != Some(remote.generation)
+        || local.dataset_id != source.dataset_id
+        || i64::try_from(local.generation).ok() != Some(remote.generation)
+    {
+        return Err(StorageError(BlockerCode::OperationConflict));
+    }
+    Ok(())
 }
 
 impl StorageService {
@@ -321,24 +383,76 @@ impl StorageService {
         let run_id = record
             .run_id
             .ok_or(StorageError(BlockerCode::OperationConflict))?;
-        let storage = self.connect().await?;
-        self.save(&mut record, OperationState::Committing)?;
+        let Some(_claim) = self.claim(record.operation_id) else {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        };
+        let _owner = self
+            .journal
+            .claim_return(record.operation_id)
+            .map_err(|_| StorageError(BlockerCode::OperationConflict))?;
+        let completed_failure = record.state == OperationState::Failed
+            && matches!(
+                codex_storage_authority::authority_state(&self.inputs.codex_home),
+                Ok(AuthorityState::Local(_))
+            );
+        if self.operation(record.operation_id)? != record
+            || record.action != PlanAction::Return
+            || (!matches!(
+                record.state,
+                OperationState::Ready | OperationState::Committing
+            ) && !completed_failure)
+        {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        let source = self.return_source(&record)?;
+        self.check_return_intent(&record)?;
         let staged_home = self.staged_home(record.operation_id);
         let config = self.staged_config(&staged_home)?;
-        let returning = ReturnCutover::new(
-            self.inputs.codex_home.clone(),
-            staged_home,
-            Migrator::new(self.staged_source(config), storage.pool().clone()),
-        );
+        let storage = self.connect().await?;
+        let migrator = Migrator::new(self.staged_source(config), storage.pool().clone());
+        if let Ok(AuthorityState::Local(local)) =
+            codex_storage_authority::authority_state(&self.inputs.codex_home)
+        {
+            if let Err(error) = check_completed_return(
+                migrator.activation_state().await,
+                run_id,
+                source,
+                &local.identity,
+            ) {
+                storage.close().await;
+                return Err(error);
+            }
+            // A leftover owned plan after authority publication can now be discarded.
+            let returning =
+                ReturnCutover::new(self.inputs.codex_home.clone(), staged_home, migrator);
+            let recovered = returning.recover().await;
+            storage.close().await;
+            recovered.map_err(|error| StorageError(error.into()))?;
+            record.blocker = None;
+            self.save(&mut record, OperationState::Active)?;
+            return Ok(record);
+        }
+        if let Err(error) = self.save(&mut record, OperationState::Committing) {
+            storage.close().await;
+            return Err(error);
+        }
+        let returning = ReturnCutover::new(self.inputs.codex_home.clone(), staged_home, migrator);
         // An interrupted earlier attempt left an intent behind; settle it before starting.
         let result = match returning.recover().await {
             Ok(RecoveryOutcome::RolledForward { .. }) => Ok(()),
-            Ok(_) => returning.execute(run_id).await.map(|_| ()),
+            Ok(RecoveryOutcome::RolledBack) => {
+                storage.close().await;
+                record.blocker = None;
+                self.save(&mut record, OperationState::Cancelled)?;
+                return Ok(record);
+            }
+            Ok(RecoveryOutcome::Idle) => returning.execute(run_id).await.map(|_| ()),
             Err(error) => Err(error),
         };
         storage.close().await;
         match result {
             Ok(()) => {
+                record.blocker = None;
                 self.save(&mut record, OperationState::Active)?;
                 Ok(record)
             }
@@ -355,13 +469,99 @@ impl StorageService {
     pub(crate) async fn recover_return(&self) -> Result<RecoveryReport, StorageError> {
         let plan = read_plan(&self.inputs.codex_home).map_err(internal)?;
         let Some(plan) = plan else {
+            let intent = read_cutover(&self.inputs.codex_home).map_err(internal)?;
+            let storage = self.connect().await?;
+            let remote = self.migrator(&storage).activation_state().await;
+            storage.close().await;
+            let remote = remote.map_err(|error| StorageError(error.into()))?;
+            let Some(owner) = recovery_owner(
+                self.journal.list(),
+                remote.run_id,
+                intent.map(|intent| intent.run_id),
+            )?
+            else {
+                return Ok(RecoveryReport {
+                    outcome: RecoveryKind::Idle,
+                    operations: Vec::new(),
+                });
+            };
+            // Without an install plan a retired dataset can only acknowledge a
+            // completed handoff. Never start a new swap from incomplete staging.
+            let local = matches!(
+                codex_storage_authority::authority_state(&self.inputs.codex_home),
+                Ok(AuthorityState::Local(_))
+            );
+            if remote.retired != local {
+                return Err(StorageError(BlockerCode::OperationConflict));
+            }
+            if !local {
+                let source = self.return_source(&owner)?;
+                if remote.dataset_id != Some(source.dataset_id)
+                    || remote.generation != source.generation
+                {
+                    return Err(StorageError(BlockerCode::DatasetMismatch));
+                }
+            }
+            // Both paths recheck the journal under the operation lock and verify the
+            // owned source before settling the SQL run.
+            let settled = if remote.retired
+                || (remote.migrating && owner.state == OperationState::Committing)
+            {
+                self.activate_return(owner).await?
+            } else {
+                self.cancel_return(owner).await?
+            };
             return Ok(RecoveryReport {
-                outcome: RecoveryKind::Idle,
-                operations: Vec::new(),
+                outcome: if settled.state == OperationState::Active {
+                    RecoveryKind::RolledForward
+                } else {
+                    RecoveryKind::RolledBack
+                },
+                operations: vec![settled],
             });
         };
-        let storage = self.connect().await?;
+        let owners: Vec<_> = self
+            .journal
+            .list()
+            .into_iter()
+            .filter(|record| {
+                record.action == PlanAction::Return
+                    && record.run_id == Some(plan.run_id)
+                    && matches!(
+                        record.state,
+                        OperationState::Committing | OperationState::Failed
+                    )
+                    && self.staged_home(record.operation_id) == plan.staged_home
+            })
+            .collect();
+        if owners.len() != 1 {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        self.return_source(&owners[0])?;
+        if matches!(
+            codex_storage_authority::authority_state(&self.inputs.codex_home),
+            Ok(codex_storage_authority::AuthorityState::Local(_))
+        ) {
+            let completed = self.activate_return(owners[0].clone()).await?;
+            return Ok(RecoveryReport {
+                outcome: RecoveryKind::RolledForward,
+                operations: vec![completed],
+            });
+        }
+        let Some(_claim) = self.claim(owners[0].operation_id) else {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        };
+        let _owner = self
+            .journal
+            .claim_return(owners[0].operation_id)
+            .map_err(|_| StorageError(BlockerCode::OperationConflict))?;
+        let owner = self.operation(owners[0].operation_id)?;
+        if owner != owners[0] {
+            return Err(StorageError(BlockerCode::OperationConflict));
+        }
+        self.check_return_intent(&owner)?;
         let config = self.staged_config(&plan.staged_home)?;
+        let storage = self.connect().await?;
         let returning = ReturnCutover::new(
             self.inputs.codex_home.clone(),
             plan.staged_home,
@@ -371,9 +571,7 @@ impl StorageService {
         storage.close().await;
         let outcome = outcome.map_err(|error| StorageError(error.into()))?;
         let mut touched = Vec::new();
-        for mut record in self.journal.list().into_iter().filter(|record| {
-            record.action == PlanAction::Return && record.state == OperationState::Committing
-        }) {
+        for mut record in [owner] {
             match outcome {
                 RecoveryOutcome::RolledForward { .. } => {
                     record.blocker = None;
@@ -410,8 +608,8 @@ impl StorageService {
             .journal
             .claim_return(record.operation_id)
             .map_err(|_| StorageError(BlockerCode::OperationConflict))?;
-        record = self.operation(record.operation_id)?;
-        if record.action != PlanAction::Return
+        if self.operation(record.operation_id)? != record
+            || record.action != PlanAction::Return
             || matches!(
                 record.state,
                 OperationState::Active | OperationState::Cancelled
@@ -477,3 +675,7 @@ impl StorageService {
         Ok(record)
     }
 }
+
+#[cfg(test)]
+#[path = "ops_return_tests.rs"]
+mod tests;
