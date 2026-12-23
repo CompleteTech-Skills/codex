@@ -1,5 +1,6 @@
 use super::*;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::io::Write;
 use std::sync::Arc;
 impl Journal {
@@ -16,15 +17,13 @@ impl Journal {
         *binding = Some(Arc::clone(&lease));
         Ok(lease)
     }
-    fn persist_owned(
+    fn sync_owned(
         &self,
         lease: &namespace::Namespace,
         name: &OsStr,
-        file: &mut std::fs::File,
-        encoded: &[u8],
+        file: &std::fs::File,
         phase: &'static str,
     ) -> io::Result<()> {
-        file.write_all(encoded)?;
         lease.verify_file(name, file)?;
         self.sync(file, &self.directory.join(name), phase)?;
         lease.verify_file(name, file)
@@ -42,13 +41,9 @@ impl Journal {
             OsStr::new(&name),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )?;
-        self.persist_owned(
-            &lease,
-            OsStr::new(&name),
-            &mut file,
-            &encoded,
-            "record-file",
-        )?;
+        file.try_lock().map_err(io::Error::other)?;
+        file.write_all(&encoded)?;
+        self.sync_owned(&lease, OsStr::new(&name), &file, "record-file")?;
         self.sync(lease.leaf()?, &self.directory, "journal-parent")?;
         lease.verify_file(OsStr::new(&name), &file)?;
         self.notify(record);
@@ -59,25 +54,34 @@ impl Journal {
         let lease = self.owned_namespace(false)?;
         let target = format!("{}.json", record.operation_id);
         let original = lease.open_regular(OsStr::new(&target), libc::O_RDONLY)?;
-        read_open_record(
+        // The old inode excludes competing replacements until rename. Lock the
+        // new inode before publication too, so a fresh open cannot race the
+        // parent sync, final identity check or observer acknowledgment.
+        original.try_lock().map_err(io::Error::other)?;
+        let (current, _) = read_open_record(
             &self.path(record.operation_id),
             record.operation_id,
             original.try_clone()?,
             RECORD_BYTE_LIMIT,
         )?;
         lease.verify_file(OsStr::new(&target), &original)?;
+        if !same_owner(&current, record) {
+            return Err(invalid_record("operation record owner changed"));
+        }
+        self.reclaim_abandoned_updates(&lease, record)?;
         let temporary = format!("{}.{}.json.tmp", record.operation_id, Uuid::new_v4());
         let mut file = lease.open_regular(
             OsStr::new(&temporary),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )?;
-        self.persist_owned(
-            &lease,
-            OsStr::new(&temporary),
-            &mut file,
-            &encoded,
-            "update-file",
-        )?;
+        file.try_lock().map_err(io::Error::other)?;
+        if let Err(error) = file.write_all(&encoded) {
+            // A short write cannot be decoded on retry. The creating writer
+            // still holds the descriptor needed to remove its own partial file.
+            lease.remove_temporary(OsStr::new(&temporary), &file)?;
+            return Err(error);
+        }
+        self.sync_owned(&lease, OsStr::new(&temporary), &file, "update-file")?;
         lease.verify_file(OsStr::new(&target), &original)?;
         lease.rename(OsStr::new(&temporary), &file, OsStr::new(&target))?;
         self.sync(lease.leaf()?, &self.directory, "journal-parent")?;
@@ -85,7 +89,73 @@ impl Journal {
         self.notify(record);
         Ok(())
     }
+
+    // Only the writer holding the current record lock may discard an abandoned
+    // update. Treat directory entries as hints and verify each retained file.
+    fn reclaim_abandoned_updates(
+        &self,
+        lease: &namespace::Namespace,
+        record: &OperationRecord,
+    ) -> io::Result<()> {
+        let prefix = format!("{}.", record.operation_id);
+        let mut remaining = JOURNAL_BYTE_LIMIT;
+        // A failed attempt at the entry limit can leave one extra temporary.
+        for entry in std::fs::read_dir(&self.directory)?.take(RECORD_COUNT_LIMIT + 1) {
+            let name = entry?.file_name();
+            let Some(nonce) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix(&prefix))
+                .and_then(|s| s.strip_suffix(".json.tmp"))
+            else {
+                continue;
+            };
+            if !Uuid::parse_str(nonce)
+                .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == nonce)
+            {
+                continue;
+            }
+            let Ok(file) = lease.open_regular(&name, libc::O_RDONLY) else {
+                continue;
+            };
+            if file.try_lock().is_err() {
+                continue;
+            }
+            let before = file.metadata()?;
+            if before.len() > remaining.min(RECORD_BYTE_LIMIT) as u64 {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            (&file).take(before.len()).read_to_end(&mut bytes)?;
+            remaining -= bytes.len();
+            let after = file.metadata()?;
+            if bytes.len() as u64 != before.len()
+                || before.len() != after.len()
+                || before.modified()? != after.modified()?
+            {
+                continue;
+            }
+            let Ok(staged) = serde_json::from_slice::<OperationRecord>(&bytes) else {
+                continue;
+            };
+            if same_owner(&staged, record) && staged.run_id == record.run_id {
+                lease.remove_temporary(&name, &file)?;
+            }
+        }
+        Ok(())
+    }
 }
+
+fn same_owner(current: &OperationRecord, next: &OperationRecord) -> bool {
+    current.operation_id == next.operation_id
+        && current.created_at_ms == next.created_at_ms
+        && current.action == next.action
+        && current.plan_digest == next.plan_digest
+        && current.return_source == next.return_source
+        // Forward migrations acquire their run id after the initial import.
+        && (current.run_id == next.run_id
+            || (current.action == PlanAction::Migrate && current.run_id.is_none()))
+}
+
 fn encode_record(record: &OperationRecord) -> io::Result<Vec<u8>> {
     let mut writer = BoundedRecord(Vec::new());
     serde_json::to_writer(&mut writer, record).map_err(io::Error::other)?;

@@ -163,6 +163,7 @@ fn subprocess_crash_preserves_exact_single_owner_without_success_observer() {
                 "create cannot mint a second owner"
             );
             fresh.update(&ready).expect("same-owner recovery update");
+            assert_eq!(std::fs::read_dir(&fresh.directory).unwrap().count(), 1);
             assert_eq!(
                 Journal::new(home.path())
                     .list_checked()
