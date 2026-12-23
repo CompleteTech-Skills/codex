@@ -6,6 +6,7 @@ use crate::PlanAction;
 use serde::Deserialize;
 use serde::Serialize;
 use std::io;
+#[cfg(any(not(unix), test))]
 use std::io::Write;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -67,6 +68,18 @@ pub struct OperationRecord {
 }
 
 impl OperationRecord {
+    // Setup failure evidence changes on retry. The confirmed source stays fixed.
+    #[cfg(unix)]
+    fn return_identity(&self) -> Option<(Uuid, i64, &str)> {
+        self.return_source.as_ref().map(|source| {
+            (
+                source.dataset_id,
+                source.generation,
+                source.destination.as_str(),
+            )
+        })
+    }
+
     pub(crate) fn return_unstarted(&self) -> bool {
         self.action == PlanAction::Return
             && self.copied.is_empty()
@@ -93,6 +106,8 @@ impl OperationRecord {
 pub(crate) struct Journal {
     directory: PathBuf,
     observer: Option<Observer>,
+    #[cfg(unix)]
+    namespace: std::sync::Mutex<Option<std::sync::Arc<namespace::Namespace>>>,
     #[cfg(all(test, unix))]
     sync_probe: Option<std::sync::Arc<std::sync::Mutex<SyncProbe>>>,
 }
@@ -100,29 +115,47 @@ pub(crate) struct Journal {
 /// Called with every record the journal durably writes.
 pub type Observer = std::sync::Arc<dyn Fn(&OperationRecord) + Send + Sync>;
 
+/// Release the advisory lock when its owner leaves scope. A concurrent process
+/// spawn can retain a duplicate descriptor until exec, even with O_CLOEXEC.
+pub(crate) struct JournalLock(std::fs::File);
+
+impl JournalLock {
+    fn acquire(file: std::fs::File) -> io::Result<Self> {
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "journal file locked")
+            }
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Journal {
     /// Cooperative cross-process exclusion for an operation's export and cancellation.
-    /// The persistent lock file is never removed; closing the handle releases ownership.
-    pub(crate) fn claim_return(&self, operation_id: Uuid) -> io::Result<std::fs::File> {
+    /// The persistent lock file stays in place after ownership ends.
+    pub(crate) fn claim_return(&self, operation_id: Uuid) -> io::Result<JournalLock> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.path(operation_id).with_extension("lock"))?;
-        file.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::new(io::ErrorKind::WouldBlock, "return operation locked")
-            }
-            std::fs::TryLockError::Error(error) => error,
-        })?;
-        Ok(file)
+        JournalLock::acquire(file)
     }
 
     pub(crate) fn new(codex_home: &std::path::Path) -> Self {
         Self {
             directory: codex_home.join(DIRECTORY),
             observer: None,
+            #[cfg(unix)]
+            namespace: std::sync::Mutex::new(None),
             #[cfg(all(test, unix))]
             sync_probe: None,
         }
@@ -146,43 +179,43 @@ impl Journal {
     /// Record a new operation; fails if the id is already taken.
     pub(crate) fn create(&self, record: &OperationRecord) -> io::Result<()> {
         #[cfg(unix)]
-        self.create_durable_directory()?;
+        {
+            self.create_owned(record)
+        }
         #[cfg(not(unix))]
-        std::fs::create_dir_all(&self.directory)?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.path(record.operation_id))?;
-        serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
-        file.write_all(b"\n")?;
-        #[cfg(unix)]
-        self.sync(&file, &self.path(record.operation_id), "record-file")?;
-        #[cfg(not(unix))]
-        file.sync_all()?;
-        #[cfg(unix)]
-        self.sync_parent()?;
-        self.notify(record);
-        Ok(())
+        {
+            std::fs::create_dir_all(&self.directory)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.path(record.operation_id))?;
+            serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            self.notify(record);
+            Ok(())
+        }
     }
 
     /// Replace a record atomically.
     pub(crate) fn update(&self, record: &OperationRecord) -> io::Result<()> {
-        let path = self.path(record.operation_id);
-        let temporary = path.with_extension("json.tmp");
-        let mut file = std::fs::File::create(&temporary)?;
-        serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
-        file.write_all(b"\n")?;
         #[cfg(unix)]
-        self.sync(&file, &temporary, "update-file")?;
+        {
+            self.update_owned(record)
+        }
         #[cfg(not(unix))]
-        file.sync_all()?;
-        std::fs::rename(temporary, path)?;
-        #[cfg(unix)]
-        self.sync_parent()?;
-        self.notify(record);
-        Ok(())
+        {
+            let path = self.path(record.operation_id);
+            let temporary = path.with_extension("json.tmp");
+            let mut file = std::fs::File::create(&temporary)?;
+            serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            std::fs::rename(temporary, path)?;
+            self.notify(record);
+            Ok(())
+        }
     }
-
     pub(crate) fn read(&self, operation_id: Uuid) -> io::Result<Option<OperationRecord>> {
         if !self.ordinary_directory()? {
             return Ok(None);
@@ -317,11 +350,9 @@ fn is_redirected(metadata: &std::fs::Metadata) -> bool {
 #[cfg(unix)]
 impl Journal {
     pub(crate) fn sync_parent(&self) -> io::Result<()> {
-        self.sync(
-            &std::fs::File::open(&self.directory)?,
-            &self.directory,
-            "journal-parent",
-        )
+        let lease = self.owned_namespace(false)?;
+        self.sync(lease.leaf()?, &self.directory, "journal-parent")?;
+        lease.revalidate()
     }
 
     fn sync(
@@ -369,14 +400,6 @@ impl Journal {
                 // Process-crash control: no stack unwinding or observer notification.
                 std::process::exit(87);
             }
-        }
-        Ok(())
-    }
-    fn create_durable_directory(&self) -> io::Result<()> {
-        let absolute = std::path::absolute(&self.directory)?;
-        std::fs::create_dir_all(&absolute)?;
-        for parent in absolute.ancestors().skip(1) {
-            self.sync(&std::fs::File::open(parent)?, parent, "ancestor-parent")?;
         }
         Ok(())
     }
@@ -513,3 +536,10 @@ fn read_open_record_bounded(
 #[cfg(test)]
 #[path = "journal_read_tests.rs"]
 mod bounded_read_tests;
+
+#[cfg(unix)]
+#[path = "journal_namespace.rs"]
+mod namespace;
+#[cfg(unix)]
+#[path = "journal_owned_writes.rs"]
+mod owned_writes;

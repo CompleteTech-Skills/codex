@@ -161,10 +161,13 @@ fn subprocess_crash_preserves_exact_single_owner_without_success_observer() {
                 }
             );
             assert_eq!(
-                fresh
-                    .path(planned.operation_id)
-                    .with_extension("json.tmp")
-                    .exists(),
+                std::fs::read_dir(&fresh.directory)
+                    .unwrap()
+                    .any(|entry| entry
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|value| value == "tmp")),
                 mode == "update" && phase == "update-file"
             );
             assert!(
@@ -173,6 +176,7 @@ fn subprocess_crash_preserves_exact_single_owner_without_success_observer() {
             );
             fresh.update(&ready).expect("same-owner recovery update");
             assert_eq!(Journal::new(home.path()).list(), vec![ready.clone()]);
+            assert_eq!(std::fs::read_dir(&fresh.directory).unwrap().count(), 1);
             assert_eq!(
                 Journal::new(home.path())
                     .list_checked()

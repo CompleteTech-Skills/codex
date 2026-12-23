@@ -199,6 +199,16 @@ impl Namespace {
         }
         Ok(())
     }
+    pub(super) fn remove_temporary(&self, basename: &OsStr, original: &File) -> io::Result<()> {
+        self.verify_file(basename, original)?;
+        let component = name(basename)?;
+        // SAFETY: the caller holds both operation and temporary locks. The verified
+        // basename is a single component relative to the retained journal directory.
+        if unsafe { libc::unlinkat(self.leaf()?.as_raw_fd(), component.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
     pub(super) fn rename(&self, from: &OsStr, original: &File, to: &OsStr) -> io::Result<()> {
         self.verify_file(from, original)?;
         let from = name(from)?;

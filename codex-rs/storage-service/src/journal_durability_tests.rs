@@ -110,10 +110,13 @@ fn update_failure_preserves_old_before_rename_and_visible_new_after_rename_witho
             Some(expected)
         );
         assert_eq!(
-            journal
-                .path(ready.operation_id)
-                .with_extension("json.tmp")
-                .exists(),
+            std::fs::read_dir(&journal.directory)
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|value| value == "tmp")),
             phase == "update-file"
         );
         journal.update(&ready).unwrap();
@@ -170,4 +173,162 @@ async fn terminal_service_retries_require_parent_sync_after_restart() {
         );
         assert!(seen.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn retry_reclaims_the_abandoned_update_at_the_entry_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let (journal, probe, seen) = fixture(home.path());
+    let planned = record(OperationState::Planned);
+    let ready = record(OperationState::Ready);
+    journal.create(&planned).unwrap();
+    for index in 1..RECORD_COUNT_LIMIT {
+        std::fs::File::create(journal.directory.join(format!("{index}.lock"))).unwrap();
+    }
+    for _ in 0..2 {
+        probe.lock().unwrap().fail = Some("update-file");
+        assert!(journal.update(&ready).is_err());
+        assert_eq!(
+            std::fs::read_dir(&journal.directory).unwrap().count(),
+            RECORD_COUNT_LIMIT + 1
+        );
+    }
+    assert_eq!(*seen.lock().unwrap(), vec![planned]);
+    let fresh = Journal::new(home.path());
+    fresh.update(&ready).unwrap();
+    assert_eq!(fresh.list_checked().unwrap(), vec![ready]);
+}
+
+#[test]
+fn retry_preserves_untrusted_or_busy_temporary_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = Journal::new(home.path());
+    let planned = record(OperationState::Planned);
+    let ready = record(OperationState::Ready);
+    journal.create(&planned).unwrap();
+    let temporary = || {
+        journal.directory.join(format!(
+            "{}.{}.json.tmp",
+            planned.operation_id,
+            Uuid::new_v4()
+        ))
+    };
+    let foreign = temporary();
+    let mut other = ready.clone();
+    other.run_id = Some(Uuid::new_v4());
+    let foreign_bytes = serde_json::to_vec(&other).unwrap();
+    std::fs::write(&foreign, &foreign_bytes).unwrap();
+    let busy = temporary();
+    let bytes = serde_json::to_vec(&ready).unwrap();
+    std::fs::write(&busy, &bytes).unwrap();
+    let held = std::fs::File::open(&busy).unwrap();
+    held.try_lock().unwrap();
+    let malformed = temporary();
+    std::fs::write(&malformed, b"{").unwrap();
+    let link = temporary();
+    std::os::unix::fs::symlink(&busy, &link).unwrap();
+    journal.update(&ready).unwrap();
+    assert_eq!(std::fs::read(&busy).unwrap(), bytes);
+    assert_eq!(std::fs::read(foreign).unwrap(), foreign_bytes);
+    assert_eq!(std::fs::read(malformed).unwrap(), b"{");
+    assert_eq!(std::fs::read_link(link).unwrap(), busy);
+}
+
+#[test]
+fn an_inherited_descriptor_cannot_extend_a_completed_write_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("record");
+    let writer = JournalLock::acquire(std::fs::File::create(&path).unwrap()).unwrap();
+    let inherited = writer.0.try_clone().unwrap();
+    let next = std::fs::File::open(&path).unwrap();
+    assert!(matches!(
+        next.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(writer);
+    next.try_lock().unwrap();
+    drop(inherited);
+}
+
+#[test]
+fn both_record_inodes_exclude_other_writers_until_acknowledgment() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = Journal::new(home.path());
+    let planned = record(OperationState::Planned);
+    let ready = record(OperationState::Ready);
+    journal.create(&planned).unwrap();
+    let old = std::fs::File::open(journal.path(planned.operation_id)).unwrap();
+    old.try_lock().unwrap();
+    assert!(journal.update(&ready).is_err());
+    assert_eq!(journal.read(planned.operation_id).unwrap(), Some(planned));
+    assert_eq!(std::fs::read_dir(&journal.directory).unwrap().count(), 1);
+    old.unlock().unwrap();
+    drop(old);
+
+    // A fresh handle opened by the observer sees the replacement after rename.
+    let competitor = Journal::new(home.path());
+    let updating = journal.observed_by(Arc::new(move |_| {
+        assert!(
+            competitor
+                .update(&record(OperationState::Cancelled))
+                .is_err()
+        );
+    }));
+    updating.update(&ready).unwrap();
+    assert_eq!(updating.read(ready.operation_id).unwrap(), Some(ready));
+    updating.update(&record(OperationState::Active)).unwrap();
+}
+
+#[test]
+fn replacement_rejects_a_different_export_owner_for_the_same_operation_id() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = Journal::new(home.path());
+    let planned = record(OperationState::Planned);
+    journal.create(&planned).unwrap();
+    let mut other = record(OperationState::Ready);
+    other.run_id = Some(Uuid::new_v4());
+    assert!(journal.update(&other).is_err());
+    assert_eq!(journal.list_checked().unwrap(), vec![planned]);
+}
+
+#[test]
+fn setup_evidence_can_change_without_allowing_a_new_source_or_erasing_an_export() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = Journal::new(home.path());
+    let mut value = record(OperationState::Planned);
+    journal.create(&value).unwrap();
+    value.transition_to(OperationState::Failed);
+    assert!(value.return_unstarted());
+    journal.update(&value).unwrap();
+    let mut changed = value.clone();
+    changed
+        .return_source
+        .as_mut()
+        .unwrap()
+        .destination
+        .push_str("-different");
+    assert!(journal.update(&changed).is_err());
+    let mut copying = value.clone();
+    copying.transition_to(OperationState::Copying);
+    journal.update(&copying).unwrap();
+    assert!(journal.update(&value).is_err());
+    assert_eq!(journal.read(value.operation_id).unwrap(), Some(copying));
+}
+
+#[test]
+fn forward_migration_can_bind_its_initial_run_once() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = Journal::new(home.path());
+    let mut migrating = record(OperationState::Copying);
+    migrating.action = PlanAction::Migrate;
+    migrating.return_source = None;
+    migrating.run_id = None;
+    journal.create(&migrating).unwrap();
+    migrating.state = OperationState::Verifying;
+    migrating.run_id = Some(Uuid::new_v4());
+    journal.update(&migrating).unwrap();
+    let mut stale = migrating.clone();
+    stale.run_id = None;
+    assert!(journal.update(&stale).is_err());
+    assert_eq!(journal.list_checked().unwrap(), vec![migrating]);
 }
