@@ -186,7 +186,7 @@ impl Journal {
         }
         let mut records = Vec::new();
         let mut owners = std::collections::HashSet::new();
-        let mut bytes = 0_usize;
+        let mut remaining = JOURNAL_BYTE_LIMIT;
         let mut entries = 0_usize;
         for entry in std::fs::read_dir(&self.directory)? {
             let entry = entry?;
@@ -226,12 +226,7 @@ impl Journal {
                     "operation record filename",
                 ));
             }
-            let (record, size) =
-                read_record_bounded(&path, operation_id, JOURNAL_BYTE_LIMIT - bytes)?;
-            bytes += size;
-            if bytes > JOURNAL_BYTE_LIMIT {
-                return Err(invalid_record("journal byte limit"));
-            }
+            let record = read_record_bounded(&path, operation_id, &mut remaining)?;
             if record.operation_id != operation_id || !owners.insert(operation_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -252,10 +247,22 @@ impl Journal {
         let Ok(entries) = std::fs::read_dir(&self.directory) else {
             return Vec::new();
         };
+        let paths = entries
+            .take(RECORD_COUNT_LIMIT)
+            .flatten()
+            .map(|entry| entry.path());
+        Self::display_records(paths, JOURNAL_BYTE_LIMIT)
+    }
+
+    fn display_records(
+        paths: impl IntoIterator<Item = PathBuf>,
+        mut remaining: usize,
+    ) -> Vec<OperationRecord> {
         let mut records = Vec::new();
-        let mut bytes = 0_usize;
-        for entry in entries.take(RECORD_COUNT_LIMIT).flatten() {
-            let path = entry.path();
+        for path in paths {
+            if remaining == 0 {
+                break;
+            }
             let Some(id) = path
                 .file_stem()
                 .and_then(|name| name.to_str())
@@ -263,11 +270,7 @@ impl Journal {
             else {
                 continue;
             };
-            if let Ok((record, size)) = read_record_bounded(&path, id, JOURNAL_BYTE_LIMIT - bytes) {
-                bytes += size;
-                if bytes > JOURNAL_BYTE_LIMIT {
-                    break;
-                }
+            if let Ok(record) = read_record_bounded(&path, id, &mut remaining) {
                 records.push(record);
             }
         }
@@ -384,14 +387,14 @@ fn read_record(path: &std::path::Path, expected: Uuid) -> io::Result<(OperationR
 fn read_record_bounded(
     path: &std::path::Path,
     expected: Uuid,
-    remaining: usize,
-) -> io::Result<(OperationRecord, usize)> {
+    remaining: &mut usize,
+) -> io::Result<OperationRecord> {
     if path.file_name().and_then(|name| name.to_str()) != Some(format!("{expected}.json").as_str())
     {
         return Err(invalid_record("operation record filename"));
     }
     let file = open_record(path)?;
-    read_open_record(path, expected, file, remaining.min(RECORD_BYTE_LIMIT))
+    read_open_record_bounded(path, expected, file, remaining)
 }
 fn open_record(path: &std::path::Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -412,10 +415,22 @@ fn open_record(path: &std::path::Path) -> io::Result<std::fs::File> {
 fn read_open_record(
     path: &std::path::Path,
     expected: Uuid,
-    mut file: std::fs::File,
+    file: std::fs::File,
     limit: usize,
 ) -> io::Result<(OperationRecord, usize)> {
+    let mut remaining = limit;
+    let record = read_open_record_bounded(path, expected, file, &mut remaining)?;
+    Ok((record, limit - remaining))
+}
+
+fn read_open_record_bounded(
+    path: &std::path::Path,
+    expected: Uuid,
+    mut file: std::fs::File,
+    remaining: &mut usize,
+) -> io::Result<OperationRecord> {
     use std::io::Read;
+    let limit = (*remaining).min(RECORD_BYTE_LIMIT);
     let before = file.metadata()?;
     if !before.is_file() || is_redirected(&before) || before.len() > limit as u64 {
         return Err(invalid_record("operation record type or byte limit"));
@@ -428,7 +443,12 @@ fn read_open_record(
         }
     }
     let mut bytes = Vec::new();
-    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    // Even a skipped record spends the bytes read before an I/O, identity or decode error.
+    // Probe for growth only when the aggregate budget has room for that extra byte.
+    let cap = (*remaining).min(RECORD_BYTE_LIMIT + 1);
+    let read = (&mut file).take(cap as u64).read_to_end(&mut bytes);
+    *remaining -= bytes.len();
+    read?;
     if bytes.len() > limit || bytes.len() as u64 != before.len() {
         return Err(invalid_record("operation record byte limit or changed"));
     }
@@ -457,7 +477,7 @@ fn read_open_record(
     if record.operation_id != expected {
         return Err(invalid_record("operation record identity"));
     }
-    Ok((record, bytes.len()))
+    Ok(record)
 }
 #[cfg(test)]
 #[path = "journal_read_tests.rs"]
