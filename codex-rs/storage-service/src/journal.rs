@@ -34,13 +34,16 @@ impl OperationState {
     }
 }
 
-/// One operation as it is stored and reported.
+/// The confirmed source and admission evidence for a return.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ReturnSource {
     pub dataset_id: Uuid,
     pub generation: i64,
     /// Credential-free endpoint/database/namespace selected by the confirmed plan.
     pub destination: String,
+    /// No attempt reached export admission. Older failures need remote ownership checks.
+    #[serde(default)]
+    pub failed_before_export: bool,
 }
 
 /// One operation as it is stored and reported.
@@ -61,6 +64,29 @@ pub struct OperationRecord {
     pub blocker: Option<BlockerCode>,
     /// Rows copied so far, by domain name.
     pub copied: Vec<(String, u64)>,
+}
+
+impl OperationRecord {
+    pub(crate) fn return_unstarted(&self) -> bool {
+        self.action == PlanAction::Return
+            && self.copied.is_empty()
+            && self.return_source.as_ref().is_some_and(|source| {
+                self.state == OperationState::Planned
+                    || (self.state == OperationState::Failed && source.failed_before_export)
+            })
+    }
+
+    pub(crate) fn transition_to(&mut self, state: OperationState) {
+        // A setup failure on a retry cannot rule out a fence from an earlier attempt.
+        let failed_before_export = state == OperationState::Failed && self.return_unstarted();
+        if let Some(source) = &mut self.return_source {
+            source.failed_before_export = failed_before_export;
+            if state == OperationState::Copying {
+                self.blocker = None;
+            }
+        }
+        self.state = state;
+    }
 }
 
 /// The operation records of one home.
@@ -84,7 +110,12 @@ impl Journal {
             .create(true)
             .truncate(false)
             .open(self.path(operation_id).with_extension("lock"))?;
-        file.try_lock().map_err(io::Error::other)?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "return operation locked")
+            }
+            std::fs::TryLockError::Error(error) => error,
+        })?;
         Ok(file)
     }
 
@@ -129,11 +160,7 @@ impl Journal {
         #[cfg(not(unix))]
         file.sync_all()?;
         #[cfg(unix)]
-        self.sync(
-            &std::fs::File::open(&self.directory)?,
-            &self.directory,
-            "journal-parent",
-        )?;
+        self.sync_parent()?;
         self.notify(record);
         Ok(())
     }
@@ -151,11 +178,7 @@ impl Journal {
         file.sync_all()?;
         std::fs::rename(temporary, path)?;
         #[cfg(unix)]
-        self.sync(
-            &std::fs::File::open(&self.directory)?,
-            &self.directory,
-            "journal-parent",
-        )?;
+        self.sync_parent()?;
         self.notify(record);
         Ok(())
     }
@@ -286,8 +309,21 @@ fn is_redirected(metadata: &std::fs::Metadata) -> bool {
     metadata.file_attributes() & 0x400 != 0
 }
 
+#[cfg(not(windows))]
+fn is_redirected(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
 #[cfg(unix)]
 impl Journal {
+    pub(crate) fn sync_parent(&self) -> io::Result<()> {
+        self.sync(
+            &std::fs::File::open(&self.directory)?,
+            &self.directory,
+            "journal-parent",
+        )
+    }
+
     fn sync(
         &self,
         file: &std::fs::File,
@@ -295,7 +331,7 @@ impl Journal {
         phase: &'static str,
     ) -> io::Result<()> {
         #[cfg(test)]
-        self.crash_boundary(phase, false)?;
+        self.crash_boundary(phase, /*after*/ false)?;
         #[cfg(test)]
         if let Some(probe) = &self.sync_probe {
             let mut probe = probe
@@ -311,7 +347,7 @@ impl Journal {
         let _ = (path, phase);
         file.sync_all()?;
         #[cfg(test)]
-        self.crash_boundary(phase, true)?;
+        self.crash_boundary(phase, /*after*/ true)?;
         Ok(())
     }
     #[cfg(test)]
@@ -351,11 +387,6 @@ struct SyncProbe {
     fail: Option<&'static str>,
     events: Vec<(&'static str, PathBuf)>,
     crash: Option<(&'static str, bool, PathBuf)>,
-}
-
-#[cfg(not(windows))]
-fn is_redirected(metadata: &std::fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
 }
 
 #[cfg(test)]
