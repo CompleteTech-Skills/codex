@@ -63,7 +63,7 @@ The entrypoint should be as short as the task permits while retaining important 
 
 Use `scripts/` for executable code when the same logic would otherwise be rewritten repeatedly or deterministic execution materially improves reliability.
 
-- **Example:** `scripts/rotate_pdf.py` for a PDF operation that would otherwise require recreating the same code.
+- **Example:** `scripts/<helper>.py` for a deterministic operation that would otherwise require recreating the same code.
 - **Useful for:** Repeated transformations, reliable API operations, data processing, and other concrete automation.
 - **Validation:** Run new or changed scripts to verify their behavior. Scripts can usually be executed without loading their full implementation into context, although an agent may need to inspect them when patching or adapting them.
 
@@ -71,7 +71,7 @@ Use `scripts/` for executable code when the same logic would otherwise be rewrit
 
 Use `references/` for documentation that is needed only in particular contexts.
 
-- **Examples:** `references/schema.md` for database tables, `references/policies.md` for domain rules, `references/api_docs.md` for an API, or separate writing guides for different deliverables.
+- **Examples:** `references/<schema>.md` for database tables, `references/<policies>.md` for domain rules, `references/<api>.md` for an API, or separate writing guides for different deliverables.
 - **Useful for:** Schemas, API documentation, company policies, format-specific procedures, detailed workflows, and substantial examples.
 - **Routing:** Link each reference from `SKILL.md` or another relevant resource and explain when it should be read. Keep information in one place instead of duplicating it across the entrypoint and references.
 
@@ -83,7 +83,7 @@ For large references, include useful search terms or a short contents section wh
 
 Use `assets/` for files that belong in generated output rather than in the model's instructions.
 
-- **Examples:** `assets/logo.png`, `assets/slides.pptx`, `assets/font.ttf`, or `assets/frontend-template/`.
+- **Examples:** `assets/<logo>.png`, `assets/<slides>.pptx`, `assets/<font>.ttf`, or `assets/<template>/`.
 - **Useful for:** Templates, images, fonts, icons, boilerplate projects, and other files copied or adapted into the result.
 - **Context:** Do not load assets as instructions unless the task requires inspecting them.
 
@@ -112,7 +112,7 @@ Include optional interface fields only when the user provides or requests them.
 
 ### What Not to Include
 
-Include files that directly support the skill's work. Avoid adding a `README.md`, installation guide, changelog, duplicated quick reference, or other auxiliary documentation unless a specific task or packaging requirement calls for it.
+Include files that directly support the skill's work. Avoid adding a README, installation guide, changelog, duplicated quick reference, or other auxiliary documentation unless a specific task or packaging requirement calls for it.
 
 ## Progressive Disclosure in Practice
 
@@ -129,7 +129,7 @@ cloud-deploy/
     `-- azure.md
 ```
 
-When the user chooses AWS, read `references/aws.md`; do not also load the GCP and Azure guides. The same pattern can separate business domains, deliverable types, or other genuinely distinct operating modes.
+When the user chooses a provider, read `references/<provider>.md`; do not also load guides for other providers. The same pattern can separate business domains, deliverable types, or other genuinely distinct operating modes.
 
 A short skill can instead route to details only when an advanced operation needs them:
 
@@ -138,8 +138,8 @@ A short skill can instead route to details only when an advanced operation needs
 
 Handle ordinary edits directly.
 
-- For tracked changes, read [references/redlining.md](references/redlining.md).
-- For document internals, read [references/ooxml.md](references/ooxml.md).
+- For tracked changes, read `references/<redlining>.md`.
+- For document internals, read `references/<ooxml>.md`.
 ```
 
 These examples illustrate options, not a required structure. Choose the organization that makes the skill easier to use without loading irrelevant material.
@@ -154,9 +154,9 @@ Keep automatic skill selection enabled unless the user explicitly requests an ex
 
 For a new or substantially revised skill, consider the actual requests it should handle and which reusable resources would improve those tasks:
 
-- A repeated PDF transformation may justify a `scripts/rotate_pdf.py` helper.
-- An application-building workflow may benefit from an `assets/frontend-template/` starter.
-- A data-analysis skill may need a `references/schema.md` guide to avoid rediscovering table relationships.
+- A repeated deterministic transformation may justify a `scripts/<helper>.py` helper.
+- An application-building workflow may benefit from an `assets/<template>/` starter.
+- A data-analysis skill may need a `references/<schema>.md` guide to avoid rediscovering table relationships.
 
 Create those resources only when their concrete benefit justifies them. If the user has already explained the task clearly, proceed without requesting additional examples.
 

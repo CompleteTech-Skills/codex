@@ -220,7 +220,9 @@ def init_skill(skill_name, path, resources, include_examples, interface_override
     # Print next steps
     print(f"\n[OK] Skill '{skill_name}' initialized successfully at {skill_dir}")
     print("\nNext steps:")
-    print("1. Edit SKILL.md to complete the TODO items and update the description")
+    print(
+        "1. Complete the placeholder sections and description in the new SKILL.md for the target skill"
+    )
     if resources:
         if include_examples:
             print(
