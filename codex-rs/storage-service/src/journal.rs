@@ -34,13 +34,16 @@ impl OperationState {
     }
 }
 
-/// One operation as it is stored and reported.
+/// The confirmed source and admission evidence for a return.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ReturnSource {
     pub dataset_id: Uuid,
     pub generation: i64,
     /// Credential-free endpoint/database/namespace selected by the confirmed plan.
     pub destination: String,
+    /// No attempt reached export admission. Older failures need remote ownership checks.
+    #[serde(default)]
+    pub failed_before_export: bool,
 }
 
 /// One operation as it is stored and reported.
@@ -61,6 +64,29 @@ pub struct OperationRecord {
     pub blocker: Option<BlockerCode>,
     /// Rows copied so far, by domain name.
     pub copied: Vec<(String, u64)>,
+}
+
+impl OperationRecord {
+    pub(crate) fn return_unstarted(&self) -> bool {
+        self.action == PlanAction::Return
+            && self.copied.is_empty()
+            && self.return_source.as_ref().is_some_and(|source| {
+                self.state == OperationState::Planned
+                    || (self.state == OperationState::Failed && source.failed_before_export)
+            })
+    }
+
+    pub(crate) fn transition_to(&mut self, state: OperationState) {
+        // A setup failure on a retry cannot rule out a fence from an earlier attempt.
+        let failed_before_export = state == OperationState::Failed && self.return_unstarted();
+        if let Some(source) = &mut self.return_source {
+            source.failed_before_export = failed_before_export;
+            if state == OperationState::Copying {
+                self.blocker = None;
+            }
+        }
+        self.state = state;
+    }
 }
 
 /// The operation records of one home.
@@ -84,7 +110,12 @@ impl Journal {
             .create(true)
             .truncate(false)
             .open(self.path(operation_id).with_extension("lock"))?;
-        file.try_lock().map_err(io::Error::other)?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "return operation locked")
+            }
+            std::fs::TryLockError::Error(error) => error,
+        })?;
         Ok(file)
     }
 
@@ -129,11 +160,7 @@ impl Journal {
         #[cfg(not(unix))]
         file.sync_all()?;
         #[cfg(unix)]
-        self.sync(
-            &std::fs::File::open(&self.directory)?,
-            &self.directory,
-            "journal-parent",
-        )?;
+        self.sync_parent()?;
         self.notify(record);
         Ok(())
     }
@@ -151,11 +178,7 @@ impl Journal {
         file.sync_all()?;
         std::fs::rename(temporary, path)?;
         #[cfg(unix)]
-        self.sync(
-            &std::fs::File::open(&self.directory)?,
-            &self.directory,
-            "journal-parent",
-        )?;
+        self.sync_parent()?;
         self.notify(record);
         Ok(())
     }
@@ -186,7 +209,7 @@ impl Journal {
         }
         let mut records = Vec::new();
         let mut owners = std::collections::HashSet::new();
-        let mut bytes = 0_usize;
+        let mut remaining = JOURNAL_BYTE_LIMIT;
         let mut entries = 0_usize;
         for entry in std::fs::read_dir(&self.directory)? {
             let entry = entry?;
@@ -226,12 +249,7 @@ impl Journal {
                     "operation record filename",
                 ));
             }
-            let (record, size) =
-                read_record_bounded(&path, operation_id, JOURNAL_BYTE_LIMIT - bytes)?;
-            bytes += size;
-            if bytes > JOURNAL_BYTE_LIMIT {
-                return Err(invalid_record("journal byte limit"));
-            }
+            let record = read_record_bounded(&path, operation_id, &mut remaining)?;
             if record.operation_id != operation_id || !owners.insert(operation_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -252,10 +270,22 @@ impl Journal {
         let Ok(entries) = std::fs::read_dir(&self.directory) else {
             return Vec::new();
         };
+        let paths = entries
+            .take(RECORD_COUNT_LIMIT)
+            .flatten()
+            .map(|entry| entry.path());
+        Self::display_records(paths, JOURNAL_BYTE_LIMIT)
+    }
+
+    fn display_records(
+        paths: impl IntoIterator<Item = PathBuf>,
+        mut remaining: usize,
+    ) -> Vec<OperationRecord> {
         let mut records = Vec::new();
-        let mut bytes = 0_usize;
-        for entry in entries.take(RECORD_COUNT_LIMIT).flatten() {
-            let path = entry.path();
+        for path in paths {
+            if remaining == 0 {
+                break;
+            }
             let Some(id) = path
                 .file_stem()
                 .and_then(|name| name.to_str())
@@ -263,11 +293,7 @@ impl Journal {
             else {
                 continue;
             };
-            if let Ok((record, size)) = read_record_bounded(&path, id, JOURNAL_BYTE_LIMIT - bytes) {
-                bytes += size;
-                if bytes > JOURNAL_BYTE_LIMIT {
-                    break;
-                }
+            if let Ok(record) = read_record_bounded(&path, id, &mut remaining) {
                 records.push(record);
             }
         }
@@ -283,8 +309,21 @@ fn is_redirected(metadata: &std::fs::Metadata) -> bool {
     metadata.file_attributes() & 0x400 != 0
 }
 
+#[cfg(not(windows))]
+fn is_redirected(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
 #[cfg(unix)]
 impl Journal {
+    pub(crate) fn sync_parent(&self) -> io::Result<()> {
+        self.sync(
+            &std::fs::File::open(&self.directory)?,
+            &self.directory,
+            "journal-parent",
+        )
+    }
+
     fn sync(
         &self,
         file: &std::fs::File,
@@ -292,7 +331,7 @@ impl Journal {
         phase: &'static str,
     ) -> io::Result<()> {
         #[cfg(test)]
-        self.crash_boundary(phase, false)?;
+        self.crash_boundary(phase, /*after*/ false)?;
         #[cfg(test)]
         if let Some(probe) = &self.sync_probe {
             let mut probe = probe
@@ -308,7 +347,7 @@ impl Journal {
         let _ = (path, phase);
         file.sync_all()?;
         #[cfg(test)]
-        self.crash_boundary(phase, true)?;
+        self.crash_boundary(phase, /*after*/ true)?;
         Ok(())
     }
     #[cfg(test)]
@@ -350,11 +389,6 @@ struct SyncProbe {
     crash: Option<(&'static str, bool, PathBuf)>,
 }
 
-#[cfg(not(windows))]
-fn is_redirected(metadata: &std::fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
 #[cfg(test)]
 #[path = "journal_tests.rs"]
 mod tests;
@@ -384,14 +418,14 @@ fn read_record(path: &std::path::Path, expected: Uuid) -> io::Result<(OperationR
 fn read_record_bounded(
     path: &std::path::Path,
     expected: Uuid,
-    remaining: usize,
-) -> io::Result<(OperationRecord, usize)> {
+    remaining: &mut usize,
+) -> io::Result<OperationRecord> {
     if path.file_name().and_then(|name| name.to_str()) != Some(format!("{expected}.json").as_str())
     {
         return Err(invalid_record("operation record filename"));
     }
     let file = open_record(path)?;
-    read_open_record(path, expected, file, remaining.min(RECORD_BYTE_LIMIT))
+    read_open_record_bounded(path, expected, file, remaining)
 }
 fn open_record(path: &std::path::Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -412,10 +446,22 @@ fn open_record(path: &std::path::Path) -> io::Result<std::fs::File> {
 fn read_open_record(
     path: &std::path::Path,
     expected: Uuid,
-    mut file: std::fs::File,
+    file: std::fs::File,
     limit: usize,
 ) -> io::Result<(OperationRecord, usize)> {
+    let mut remaining = limit;
+    let record = read_open_record_bounded(path, expected, file, &mut remaining)?;
+    Ok((record, limit - remaining))
+}
+
+fn read_open_record_bounded(
+    path: &std::path::Path,
+    expected: Uuid,
+    mut file: std::fs::File,
+    remaining: &mut usize,
+) -> io::Result<OperationRecord> {
     use std::io::Read;
+    let limit = (*remaining).min(RECORD_BYTE_LIMIT);
     let before = file.metadata()?;
     if !before.is_file() || is_redirected(&before) || before.len() > limit as u64 {
         return Err(invalid_record("operation record type or byte limit"));
@@ -428,7 +474,12 @@ fn read_open_record(
         }
     }
     let mut bytes = Vec::new();
-    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    // Even a skipped record spends the bytes read before an I/O, identity or decode error.
+    // Probe for growth only when the aggregate budget has room for that extra byte.
+    let cap = (*remaining).min(RECORD_BYTE_LIMIT + 1);
+    let read = (&mut file).take(cap as u64).read_to_end(&mut bytes);
+    *remaining -= bytes.len();
+    read?;
     if bytes.len() > limit || bytes.len() as u64 != before.len() {
         return Err(invalid_record("operation record byte limit or changed"));
     }
@@ -457,7 +508,7 @@ fn read_open_record(
     if record.operation_id != expected {
         return Err(invalid_record("operation record identity"));
     }
-    Ok((record, bytes.len()))
+    Ok(record)
 }
 #[cfg(test)]
 #[path = "journal_read_tests.rs"]

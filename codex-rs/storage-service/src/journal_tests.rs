@@ -69,6 +69,7 @@ fn return_identity_survives_restart_and_export_cancel_exclude_each_other() {
         dataset_id: Uuid::new_v4(),
         generation: 2,
         destination: "host:5432/database/namespace".into(),
+        failed_before_export: false,
     });
     journal
         .create(&planned)
