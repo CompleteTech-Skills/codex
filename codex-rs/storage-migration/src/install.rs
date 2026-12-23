@@ -94,8 +94,33 @@ pub(crate) fn directory_totals(path: &Path) -> io::Result<(u64, u64)> {
     Ok((entries, bytes))
 }
 
+/// The planner installs database files, never staged WAL/SHM files. Refuse a
+/// stage that may still depend on them, including orphaned sidecars. This is a
+/// filesystem precondition, not a checkpoint or database-closure receipt.
+pub(crate) fn validate_staged_sqlite_sidecars(staged_home: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(staged_home)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| corrupt("staged filename is not Unicode"))?;
+        // Windows may resolve differently cased names to the same SQLite sidecar.
+        let name = name.to_ascii_lowercase();
+        if name.ends_with(".sqlite-wal") || name.ends_with(".sqlite-shm") {
+            return Err(corrupt(
+                "staged SQLite sidecars require checkpoint and closure before installation",
+            ));
+        }
+        if name.ends_with(".sqlite") && !entry.file_type()?.is_file() {
+            return Err(corrupt("staged SQLite database is not a regular file"));
+        }
+    }
+    Ok(())
+}
+
 /// Decide what the swap will do and record it. Fails if a plan already exists.
 pub fn plan_install(home: &Path, staged_home: &Path, run_id: Uuid) -> io::Result<InstallPlan> {
+    validate_staged_sqlite_sidecars(staged_home)?;
     let mut units = Vec::new();
     let mut staged_files = std::fs::read_dir(staged_home)?
         .collect::<io::Result<Vec<_>>>()?
@@ -251,6 +276,7 @@ pub fn discard_plan(home: &Path) -> io::Result<()> {
 /// Run or finish the swap. Safe to repeat.
 pub fn install(home: &Path, plan: &InstallPlan) -> io::Result<()> {
     validate_plan_paths(home, plan)?;
+    validate_staged_sqlite_sidecars(&plan.staged_home)?;
     std::fs::create_dir_all(&plan.backup_dir)?;
     let manifest = plan.backup_dir.join(MANIFEST_FILE);
     if !manifest.exists() {
@@ -314,4 +340,162 @@ pub fn verify_backup(plan: &InstallPlan) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod staged_sidecar_tests {
+    use super::*;
+    use codex_state::SqliteConfig;
+    use codex_utils_absolute_path::test_support::PathExt;
+
+    #[tokio::test]
+    async fn committed_wal_blocks_planning_and_install_before_any_move() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let stage = tempfile::tempdir()?;
+        let config = SqliteConfig::new_for_testing(stage.path().abs());
+        let staged = config.state_db_path();
+        let live = SqliteConfig::new_for_testing(home.path().abs()).state_db_path();
+        let wal = staged.with_extension("sqlite-wal");
+        let run_id = Uuid::new_v4();
+        std::fs::write(&live, b"original live database")?;
+
+        let pool = config.open_read_write_pool(&staged).await?;
+        sqlx::query("CREATE TABLE fixture (value INTEGER NOT NULL)")
+            .execute(&pool)
+            .await?;
+        assert!(std::fs::metadata(&wal)?.len() > 0);
+        assert_eq!(
+            plan_install(home.path(), stage.path(), run_id)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!plan_path(home.path()).exists());
+        pool.close().await;
+
+        let plan = plan_install(home.path(), stage.path(), run_id)?;
+        let planned_digest = sha256_file(&staged)?;
+        let pool = config.open_read_write_pool(&staged).await?;
+        let mut writer = pool.acquire().await?;
+        sqlx::query("PRAGMA wal_autocheckpoint = 0")
+            .execute(&mut *writer)
+            .await?;
+        sqlx::query("INSERT INTO fixture VALUES (42)")
+            .execute(&mut *writer)
+            .await?;
+        // The row is committed but the planned main file still has its old contents.
+        let frames = std::fs::read(&wal)?;
+        assert!(!frames.is_empty());
+        assert_eq!(sha256_file(&staged)?, planned_digest);
+        assert_eq!(
+            install(home.path(), &plan).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!plan.backup_dir.exists());
+        assert_eq!(read_plan(home.path())?.as_ref(), Some(&plan));
+        assert_eq!(std::fs::read(&live)?, b"original live database");
+        assert_eq!(sha256_file(&staged)?, planned_digest);
+        assert_eq!(std::fs::read(&wal)?, frames);
+
+        let checkpoint: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *writer)
+            .await?;
+        assert_eq!(checkpoint, (0, 0, 0));
+        drop(writer);
+        pool.close().await;
+        // A real checkpoint changes the bytes and invalidates the original plan.
+        assert_ne!(sha256_file(&staged)?, planned_digest);
+        let reader = config.open_read_only_pool(&staged, None).await?;
+        let value: i64 = sqlx::query_scalar("SELECT value FROM fixture")
+            .fetch_one(&reader)
+            .await?;
+        assert_eq!(value, 42);
+        reader.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn late_staged_wal_refuses_before_backup_and_can_retry_the_same_plan() {
+        let home = tempfile::tempdir().expect("isolated live home");
+        let stage = tempfile::tempdir().expect("isolated stage");
+        let live = home.path().join("memories_v2_1.sqlite");
+        let staged = stage.path().join("memories_v2_1.sqlite");
+        let wal = stage.path().join("memories_v2_1.sqlite-wal");
+        std::fs::write(&live, b"original live database").unwrap();
+        std::fs::write(&staged, b"verified staged database").unwrap();
+        let plan = plan_install(home.path(), stage.path(), Uuid::new_v4()).unwrap();
+        std::fs::write(&wal, b"late staged sidecar").unwrap();
+        assert_eq!(
+            install(home.path(), &plan).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!plan.backup_dir.exists());
+        assert_eq!(read_plan(home.path()).unwrap(), Some(plan.clone()));
+        assert_eq!(std::fs::read(&live).unwrap(), b"original live database");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"verified staged database");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"late staged sidecar");
+
+        // Fixture bytes are not a real WAL. Removing this fixture obstruction
+        // only tests same-plan retry; production must checkpoint, never delete WAL.
+        std::fs::remove_file(&wal).unwrap();
+        install(home.path(), &plan).unwrap();
+        install(home.path(), &plan).unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), b"verified staged database");
+        assert!(verify_backup(&plan).unwrap());
+    }
+
+    #[test]
+    fn staged_sidecar_refusal_preserves_files_and_creates_no_plan() {
+        for sidecar in [
+            "memories_v2_1.sqlite-wal",
+            "memories_v2_1.sqlite-shm",
+            "memories_v2_1.SQLITE-WAL",
+            "memories_v2_1.Sqlite-Shm",
+        ] {
+            for staged_database_present in [false, true] {
+                let home = tempfile::tempdir().expect("isolated live home");
+                let stage = tempfile::tempdir().expect("isolated stage");
+                let live = home.path().join("memories_v2_1.sqlite");
+                std::fs::write(&live, b"original live database").expect("live fixture");
+                if staged_database_present {
+                    std::fs::write(
+                        stage.path().join("memories_v2_1.sqlite"),
+                        b"staged database",
+                    )
+                    .expect("staged fixture");
+                }
+                let wal = stage.path().join(sidecar);
+                std::fs::write(&wal, b"retained staged sidecar").expect("sidecar fixture");
+                let error = plan_install(home.path(), stage.path(), Uuid::new_v4())
+                    .expect_err("present and orphaned staged sidecars must be refused");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(!plan_path(home.path()).exists());
+                assert_eq!(std::fs::read(&live).unwrap(), b"original live database");
+                assert_eq!(std::fs::read(&wal).unwrap(), b"retained staged sidecar");
+            }
+        }
+    }
+
+    #[test]
+    fn live_sidecar_is_preserved_in_backup_plan_for_self_contained_stage() {
+        let home = tempfile::tempdir().expect("isolated live home");
+        let stage = tempfile::tempdir().expect("isolated stage");
+        std::fs::write(stage.path().join("state_5.sqlite"), b"staged database").unwrap();
+        std::fs::write(home.path().join("state_5.sqlite-wal"), b"old live WAL").unwrap();
+        let plan = plan_install(home.path(), stage.path(), Uuid::new_v4()).unwrap();
+        assert!(
+            plan.units
+                .iter()
+                .any(|unit| unit.name == "state_5.sqlite-wal" && unit.backup_only)
+        );
+        assert!(
+            plan.units
+                .iter()
+                .any(|unit| unit.name == "state_5.sqlite" && !unit.backup_only)
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("state_5.sqlite-wal")).unwrap(),
+            b"old live WAL"
+        );
+    }
 }
