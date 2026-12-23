@@ -30,6 +30,23 @@ fn authority(error: codex_storage_authority::AuthorityError) -> CutoverError {
     CutoverError::Authority(error.to_string())
 }
 
+/// SQL recovery can span multiple transactions. Recheck the local evidence immediately
+/// before removal. Loading authority also refuses a newly recorded cutover intent.
+fn discard_unchanged_plan(
+    home: &std::path::Path,
+    expected_authority: &LocalAuthority,
+    expected_plan: &install::InstallPlan,
+) -> Result<(), MigrationError> {
+    let current = codex_storage_authority::load_authority(home)
+        .map_err(|error| MigrationError::Staging(error.to_string()))?;
+    let plan =
+        install::read_plan(home).map_err(|error| MigrationError::Staging(error.to_string()))?;
+    if &current != expected_authority || plan.as_ref() != Some(expected_plan) {
+        return Err(MigrationError::TargetBusy);
+    }
+    install::discard_plan(home).map_err(|error| MigrationError::Staging(error.to_string()))
+}
+
 /// The return of one home from one retired dataset.
 pub struct ReturnCutover {
     home: PathBuf,
@@ -129,7 +146,7 @@ impl ReturnCutover {
                     {
                         return Err(CutoverError::Conflict);
                     }
-                    install::discard_plan(&self.home).map_err(io_error)?;
+                    discard_unchanged_plan(&self.home, &local, &plan)?;
                     return Ok(RecoveryOutcome::RolledForward {
                         generation: local.identity.generation,
                     });
@@ -137,8 +154,8 @@ impl ReturnCutover {
                 codex_storage_authority::AuthorityState::Remote(local) => {
                     let generation = i64::try_from(local.identity.generation)
                         .map_err(|_| CutoverError::Conflict)?;
-                    // Intent removal may have succeeded before plan removal failed.
-                    // Require the actual export row before clearing its remaining evidence.
+                    // The plan is the last evidence of cancellation. Only clear it after
+                    // the exact export is durably abandoned and rechecked under lock.
                     self.migrator
                         .abandon_export_after(
                             plan.run_id,
@@ -147,10 +164,7 @@ impl ReturnCutover {
                                 generation,
                             },
                             false,
-                            || {
-                                install::discard_plan(&self.home)
-                                    .map_err(|error| MigrationError::Staging(error.to_string()))
-                            },
+                            || discard_unchanged_plan(&self.home, &local, &plan),
                         )
                         .await?;
                     return Ok(RecoveryOutcome::RolledBack);
@@ -210,5 +224,44 @@ impl ReturnCutover {
             RecoveryOutcome::RolledForward { .. } => Err(CutoverError::AlreadyActivated),
             outcome @ (RecoveryOutcome::RolledBack | RecoveryOutcome::Idle) => Ok(outcome),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_only_cleanup_requires_unchanged_local_evidence() {
+        let directory = tempfile::tempdir().expect("home");
+        let home = directory.path();
+        let local = codex_storage_authority::attach_remote_dataset(home, Uuid::new_v4(), 2)
+            .expect("remote authority");
+        let staging = home.join("staging");
+        std::fs::create_dir(&staging).expect("staging");
+        let plan = install::plan_install(home, &staging, Uuid::new_v4()).expect("plan");
+        let intent = begin_cutover(home, Uuid::new_v4(), ActiveBackend::Local).expect("new intent");
+        assert!(discard_unchanged_plan(home, &local, &plan).is_err());
+        assert_eq!(read_cutover(home).expect("intent"), Some(intent.clone()));
+        abandon_cutover(home, &intent).expect("settle intent");
+
+        let mut stale_authority = local.clone();
+        stale_authority.identity.generation += 1;
+        let mut stale_plan = plan.clone();
+        stale_plan.run_id = Uuid::new_v4();
+        assert!(matches!(
+            discard_unchanged_plan(home, &stale_authority, &plan),
+            Err(MigrationError::TargetBusy)
+        ));
+        assert!(matches!(
+            discard_unchanged_plan(home, &local, &stale_plan),
+            Err(MigrationError::TargetBusy)
+        ));
+        assert_eq!(
+            install::read_plan(home).expect("preserved"),
+            Some(plan.clone())
+        );
+        discard_unchanged_plan(home, &local, &plan).expect("exact markers");
+        assert!(install::read_plan(home).expect("removed").is_none());
     }
 }
