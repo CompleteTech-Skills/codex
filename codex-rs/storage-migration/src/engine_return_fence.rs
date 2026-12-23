@@ -12,6 +12,12 @@ pub(super) enum FencePoint {
     Retire,
     Abandon,
 }
+
+// A lost Ready acknowledgement can cause the same owner to reverify a completed export.
+fn accepts_export_progress(state: &str) -> bool {
+    matches!(state, "running" | "verified")
+}
+
 impl Migrator {
     pub(crate) fn check_return_owner(&self) -> Result<(), MigrationError> {
         match &self.return_fence {
@@ -91,10 +97,14 @@ impl Migrator {
         if !valid || dataset.as_deref() != Some(expected.dataset_id.to_string().as_str()) {
             return Err(MigrationError::TargetBusy);
         }
-        let run = sqlx::query("SELECT direction, source_fingerprint FROM storage_migration_runs WHERE run_id = $1 FOR UPDATE")
+        let run = sqlx::query("SELECT direction, source_fingerprint, state FROM storage_migration_runs WHERE run_id = $1 FOR UPDATE")
             .bind(run_id).fetch_optional(&mut **tx).await.map_err(target)?;
         match run {
             Some(run) => {
+                let run_state: String = run.try_get("state").map_err(target)?;
+                if matches!(point, FencePoint::Running) && !accepts_export_progress(&run_state) {
+                    return Err(MigrationError::TargetBusy);
+                }
                 let fingerprint = self.source.fingerprint().await.map_err(source)?;
                 if run.try_get::<String, _>("direction").map_err(target)? != "export"
                     || run
@@ -152,5 +162,14 @@ impl Migrator {
         self.fence_transaction(&mut tx, run_id, FencePoint::Running)
             .await?;
         tx.commit().await.map_err(target)
+    }
+}
+
+#[test]
+fn export_progress_permits_verification_replay_but_refuses_terminal_runs() {
+    assert!(accepts_export_progress("running"));
+    assert!(accepts_export_progress("verified"));
+    for state in ["failed", "abandoned", "activated", "unknown"] {
+        assert!(!accepts_export_progress(state), "{state}");
     }
 }
