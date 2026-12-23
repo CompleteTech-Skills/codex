@@ -197,6 +197,21 @@ pub struct ActivationState {
     pub dataset_id: Option<Uuid>,
 }
 
+impl ActivationState {
+    /// Identify the run to recheck under lock. A different holder can only be
+    /// considered for local cleanup while this same generation is open.
+    pub(crate) fn rollback_holder(&self, run_id: Uuid, source: ActivationTarget) -> Option<Uuid> {
+        if self.retired
+            || self.generation != source.generation
+            || self.dataset_id != Some(source.dataset_id)
+        {
+            return None;
+        }
+        self.run_id
+            .filter(|held| *held == run_id || !self.migrating)
+    }
+}
+
 fn target(error: impl std::fmt::Display) -> MigrationError {
     MigrationError::Target(error.to_string())
 }
@@ -535,6 +550,53 @@ impl Migrator {
         cleanup()?;
         tx.commit().await.map_err(target)?;
         Ok(())
+    }
+
+    /// An export can lose the acknowledgement of its durable abandonment, then another
+    /// host can export and cancel. Lock the same open dataset and both abandoned runs
+    /// while the first host clears its own markers. Never change the newer run.
+    pub(crate) async fn cleanup_superseded_export(
+        &self,
+        run_id: Uuid,
+        newer_run: Uuid,
+        expected: ActivationTarget,
+        staged_home: &std::path::Path,
+        cleanup: impl FnOnce() -> Result<(), MigrationError>,
+    ) -> Result<(), MigrationError> {
+        if run_id == newer_run || self.source.home() != staged_home {
+            return Err(MigrationError::TargetBusy);
+        }
+        let fingerprint = self.source.fingerprint().await.map_err(source)?;
+        let mut connection = self.connection().await?;
+        let mut tx = connection.begin().await.map_err(target)?;
+        sqlx::query(
+            "SELECT 1 FROM storage_activation WHERE singleton AND state = 'open' \
+             AND run_id = $1 AND dataset_id = $2 AND generation = $3 FOR UPDATE",
+        )
+        .bind(newer_run)
+        .bind(expected.dataset_id.to_string())
+        .bind(expected.generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(target)?
+        .ok_or(MigrationError::TargetBusy)?;
+        sqlx::query(
+            "SELECT 1 FROM storage_migration_runs AS original \
+             JOIN storage_migration_runs AS newer ON newer.run_id = $2 \
+             WHERE original.run_id = $1 AND original.source_fingerprint = $3 \
+             AND original.direction = 'export' AND original.state = 'abandoned' \
+             AND newer.direction = 'export' AND newer.state = 'abandoned' \
+             FOR UPDATE OF original, newer",
+        )
+        .bind(run_id)
+        .bind(newer_run)
+        .bind(fingerprint)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(target)?
+        .ok_or(MigrationError::TargetBusy)?;
+        cleanup()?;
+        tx.commit().await.map_err(target)
     }
 
     /// Hand the store back to local storage: after a verified export, close it to every writer for
