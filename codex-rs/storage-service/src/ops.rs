@@ -10,6 +10,7 @@ use crate::PlanAction;
 use crate::StorageError;
 use crate::journal::OperationRecord;
 use crate::journal::OperationState;
+use crate::ops_return::recoverable_return;
 use crate::service::StorageService;
 use codex_remote_storage::RemoteStorage;
 use codex_storage_authority::ActiveBackend;
@@ -86,7 +87,7 @@ impl StorageService {
         record: &mut OperationRecord,
         state: OperationState,
     ) -> Result<(), StorageError> {
-        record.state = state;
+        record.transition_to(state);
         record.updated_at_ms = now_ms();
         self.journal.update(record).map_err(internal)
     }
@@ -143,6 +144,7 @@ impl StorageService {
             plan_digest: plan.digest,
             state: OperationState::Planned,
             run_id: None,
+            return_source: None,
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
             blocker: None,
@@ -190,6 +192,7 @@ impl StorageService {
             plan_digest: plan.digest,
             state: OperationState::Planned,
             run_id: None,
+            return_source: None,
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
             blocker: None,
@@ -337,12 +340,15 @@ impl StorageService {
     /// Settle an interrupted cutover from the evidence on both sides and bring the records in
     /// line with the outcome.
     pub async fn recover(&self) -> Result<RecoveryReport, StorageError> {
-        let returning = read_cutover(&self.inputs.codex_home)
+        let records = self.journal.list_checked().map_err(internal)?;
+        let intent = read_cutover(&self.inputs.codex_home).map_err(internal)?;
+        let returning = read_plan(&self.inputs.codex_home)
             .map_err(internal)?
-            .is_some_and(|intent| intent.target == ActiveBackend::Local)
-            || read_plan(&self.inputs.codex_home)
-                .map_err(internal)?
-                .is_some();
+            .is_some()
+            || match &intent {
+                Some(intent) => intent.target == ActiveBackend::Local,
+                None => records.iter().any(recoverable_return),
+            };
         if returning {
             return self.recover_return().await;
         }
@@ -354,9 +360,16 @@ impl StorageService {
         let mut touched = Vec::new();
         for mut record in self
             .journal
-            .list()
+            .list_checked()
+            .map_err(internal)?
             .into_iter()
-            .filter(|record| record.state == OperationState::Committing)
+            .filter(|record| {
+                record.action == PlanAction::Migrate
+                    && record.state == OperationState::Committing
+                    && intent
+                        .as_ref()
+                        .is_some_and(|intent| record.run_id == Some(intent.run_id))
+            })
         {
             match outcome {
                 RecoveryOutcome::RolledForward { .. } => {

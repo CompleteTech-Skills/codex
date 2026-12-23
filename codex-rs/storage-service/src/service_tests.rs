@@ -160,11 +160,60 @@ fn service(
 }
 
 #[tokio::test]
+async fn stale_return_recovery_cannot_cancel_an_export_that_reached_ready() {
+    let home = tempfile::tempdir().expect("home");
+    let service = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let mut ready = OperationRecord {
+        operation_id: Uuid::new_v4(),
+        action: PlanAction::Return,
+        plan_digest: "digest".into(),
+        state: OperationState::Verifying,
+        run_id: Some(Uuid::new_v4()),
+        return_source: Some(
+            serde_json::from_value(serde_json::json!({
+                "dataset_id": Uuid::new_v4(),
+                "generation": 2,
+                "destination": "localhost:5432/codex/codex_storage"
+            }))
+            .expect("owned source"),
+        ),
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        blocker: None,
+        copied: Vec::new(),
+    };
+    service.journal.create(&ready).expect("journal");
+    let stale = ready.clone();
+    service
+        .save(&mut ready, OperationState::Ready)
+        .expect("verified");
+    assert_eq!(
+        service.cancel_return(stale).await,
+        Err(StorageError(BlockerCode::OperationConflict))
+    );
+    assert_eq!(
+        service.operation(ready.operation_id).expect("unchanged"),
+        ready
+    );
+}
+
+#[tokio::test]
 async fn real_postgres_storage_service() {
     let Ok(state) = std::env::var("CODEX_TEST_POSTGRES_STORAGE_SERVICE_STATE") else {
         return;
     };
     let state = Path::new(&state);
+    // One exclusive fixture, reset between the original and lost-cleanup boundaries.
+    run_real_postgres_storage_service(state, false).await;
+    run_real_postgres_storage_service(state, true).await;
+}
+
+async fn run_real_postgres_storage_service(state: &Path, leftover_owned_plan: bool) {
     reset_target(state).await;
     let home = populated_home().await;
 
@@ -478,6 +527,197 @@ async fn real_postgres_storage_service() {
     remote.close().await;
 
     let plan = service.plan(PlanAction::Return).await.expect("return plan");
+    // A domain failure happens after the remote fence but before an install plan exists.
+    // Explicit cancellation must use the durable pre-fence ownership identity.
+    let interrupted_id = Uuid::new_v4();
+    let (mut interrupted, created) = service
+        .prepare_return(interrupted_id, plan.plan_id, confirmed)
+        .await
+        .expect("prepare durable owner");
+    assert!(created);
+    let owned_run = interrupted.run_id.expect("identity before remote fence");
+    assert_eq!(
+        service
+            .operation(interrupted_id)
+            .expect("durable journal")
+            .run_id,
+        Some(owned_run)
+    );
+    let owned_source = interrupted.return_source.as_ref().expect("owned source");
+    let source_identity = codex_storage_migration::ActivationTarget {
+        dataset_id: owned_source.dataset_id,
+        generation: owned_source.generation,
+    };
+    let staged_home = service.staged_home(interrupted_id);
+    std::fs::create_dir_all(&staged_home).expect("staging");
+    let target = codex_storage_migration::SqliteTarget::create(
+        SqliteConfig::new_for_testing(staged_home.abs()),
+        home.path().to_path_buf(),
+        "service-provider",
+    )
+    .await
+    .expect("staged target");
+    let remote = service.connect().await.expect("remote");
+    let exporter = codex_storage_migration::Migrator::new(
+        codex_storage_migration::SqliteSource::new(target.staging().clone())
+            .relocated_from(home.path().to_path_buf()),
+        remote.pool().clone(),
+    )
+    .with_batch_size(1)
+    .with_batch_limit(1);
+    service
+        .save(&mut interrupted, OperationState::Copying)
+        .expect("copying");
+    assert!(matches!(
+        exporter
+            .export_owned(&target, owned_run, source_identity)
+            .await,
+        Err(codex_storage_migration::MigrationError::Interrupted)
+    ));
+    assert_eq!(
+        exporter.activation_state().await.expect("fenced").run_id,
+        Some(owned_run)
+    );
+    target.close().await;
+    remote.close().await;
+    service
+        .save(&mut interrupted, OperationState::Failed)
+        .expect("failure receipt");
+    assert!(
+        codex_storage_migration::read_plan(home.path())
+            .expect("no install plan")
+            .is_none()
+    );
+    let cancelled = service
+        .cancel(interrupted_id)
+        .await
+        .expect("cancel pre-install owned export");
+    assert_eq!(cancelled.operation_id, interrupted_id);
+    assert_eq!(cancelled.state, OperationState::Cancelled);
+    assert_eq!(
+        service
+            .status(true)
+            .await
+            .remote
+            .expect("reopened")
+            .state
+            .as_deref(),
+        Some("open")
+    );
+    assert_eq!(
+        service
+            .start_return(interrupted_id, plan.plan_id, confirmed)
+            .await
+            .expect("terminal retry cannot reuse abandoned staging")
+            .state,
+        OperationState::Cancelled
+    );
+    let plan = service
+        .plan(PlanAction::Return)
+        .await
+        .expect("fresh return plan");
+    // Leave an earlier failed request in the journal. It never acquired the fence
+    // and must not prevent either rollback or later completed-return recovery.
+    let stale_id = Uuid::new_v4();
+    let (stale, _) = service
+        .prepare_return(stale_id, plan.plan_id, confirmed)
+        .await
+        .expect("prepare earlier return");
+    assert_eq!(
+        wrong.run_return(stale).await,
+        Err(StorageError(BlockerCode::ConnectionFailed))
+    );
+    let stale = service.operation(stale_id).expect("failed before export");
+    assert_eq!(stale.state, OperationState::Failed);
+    // A domain failure happens after the remote fence but before an install plan exists.
+    // Recovery must use the pre-fence journal identity, not silently report Idle.
+    let interrupted_id = Uuid::new_v4();
+    let (mut interrupted, created) = service
+        .prepare_return(interrupted_id, plan.plan_id, confirmed)
+        .await
+        .expect("prepare durable owner");
+    assert!(created);
+    let owned_run = interrupted.run_id.expect("identity before remote fence");
+    assert_eq!(
+        service
+            .operation(interrupted_id)
+            .expect("durable journal")
+            .run_id,
+        Some(owned_run)
+    );
+    let owned_source = interrupted.return_source.as_ref().expect("owned source");
+    let source_identity = codex_storage_migration::ActivationTarget {
+        dataset_id: owned_source.dataset_id,
+        generation: owned_source.generation,
+    };
+    let staged_home = service.staged_home(interrupted_id);
+    std::fs::create_dir_all(&staged_home).expect("staging");
+    let target = codex_storage_migration::SqliteTarget::create(
+        SqliteConfig::new_for_testing(staged_home.abs()),
+        home.path().to_path_buf(),
+        "service-provider",
+    )
+    .await
+    .expect("staged target");
+    let remote = service.connect().await.expect("remote");
+    let exporter = codex_storage_migration::Migrator::new(
+        codex_storage_migration::SqliteSource::new(target.staging().clone())
+            .relocated_from(home.path().to_path_buf()),
+        remote.pool().clone(),
+    )
+    .with_batch_size(1)
+    .with_batch_limit(1);
+    service
+        .save(&mut interrupted, OperationState::Copying)
+        .expect("copying");
+    assert!(matches!(
+        exporter
+            .export_owned(&target, owned_run, source_identity)
+            .await,
+        Err(codex_storage_migration::MigrationError::Interrupted)
+    ));
+    assert_eq!(
+        exporter.activation_state().await.expect("fenced").run_id,
+        Some(owned_run)
+    );
+    target.close().await;
+    remote.close().await;
+    service
+        .save(&mut interrupted, OperationState::Failed)
+        .expect("failure receipt");
+    assert!(
+        codex_storage_migration::read_plan(home.path())
+            .expect("no install plan")
+            .is_none()
+    );
+    let recovered = service.recover().await.expect("recover pre-install export");
+    assert_eq!(recovered.outcome, RecoveryKind::RolledBack);
+    assert_eq!(recovered.operations.len(), 1);
+    assert_eq!(recovered.operations[0].operation_id, interrupted_id);
+    assert_eq!(recovered.operations[0].state, OperationState::Cancelled);
+    assert_eq!(service.operation(stale_id).expect("earlier failure"), stale);
+    assert_eq!(
+        service
+            .status(true)
+            .await
+            .remote
+            .expect("reopened")
+            .state
+            .as_deref(),
+        Some("open")
+    );
+    assert_eq!(
+        service
+            .start_return(interrupted_id, plan.plan_id, confirmed)
+            .await
+            .expect("terminal retry cannot reuse abandoned staging")
+            .state,
+        OperationState::Cancelled
+    );
+    let plan = service
+        .plan(PlanAction::Return)
+        .await
+        .expect("fresh return plan");
     assert!(plan.is_startable(), "{:?}", plan.blockers);
     let returning = Uuid::new_v4();
     assert_eq!(
@@ -517,8 +757,32 @@ async fn real_postgres_storage_service() {
         Some("migrating")
     );
 
-    // Cancelling reopens the dataset unchanged and a new export can be made.
-    let cancelled = service.cancel(returning).await.expect("cancel");
+    // Process loss after preparation but before retirement must reopen and cancel, rather
+    // than try to activate the now-abandoned staging under the same run.
+    let mut before_retire = ready.clone();
+    service
+        .save(&mut before_retire, OperationState::Committing)
+        .expect("committing");
+    let remote = service.connect().await.expect("remote before retirement");
+    let staged_home = service.staged_home(returning);
+    codex_storage_migration::ReturnCutover::new(
+        home.path().to_path_buf(),
+        staged_home.clone(),
+        codex_storage_migration::Migrator::new(
+            codex_storage_migration::SqliteSource::new(SqliteConfig::new_for_testing(
+                staged_home.abs(),
+            ))
+            .relocated_from(home.path().to_path_buf()),
+            remote.pool().clone(),
+        ),
+    )
+    .prepare(ready.run_id.expect("owned export"))
+    .expect("prepare before retirement");
+    remote.close().await;
+    let cancelled = service
+        .activate(returning)
+        .await
+        .expect("roll back prepared return");
     assert_eq!(cancelled.state, OperationState::Cancelled);
     assert_eq!(
         service
@@ -530,16 +794,196 @@ async fn real_postgres_storage_service() {
             .as_deref(),
         Some("open")
     );
+    // Cancellation must settle an owned plan whose intent was removed before cleanup.
+    let cancel_plan = service.plan(PlanAction::Return).await.expect("cancel plan");
+    let cancel_id = Uuid::new_v4();
+    let cancel_ready = service
+        .start_return(cancel_id, cancel_plan.plan_id, confirmed)
+        .await
+        .expect("export for cancellation");
+    let staged_home = service.staged_home(cancel_id);
+    let remote = service.connect().await.expect("prepare cancellation");
+    let cutover = codex_storage_migration::ReturnCutover::new(
+        home.path().to_path_buf(),
+        staged_home.clone(),
+        codex_storage_migration::Migrator::new(
+            codex_storage_migration::SqliteSource::new(SqliteConfig::new_for_testing(
+                staged_home.abs(),
+            ))
+            .relocated_from(home.path().to_path_buf()),
+            remote.pool().clone(),
+        ),
+    );
+    let intent = cutover
+        .prepare(cancel_ready.run_id.expect("cancel owner"))
+        .expect("prepare");
+    codex_storage_authority::abandon_cutover(home.path(), &intent).expect("intent removed");
+    remote.close().await;
+    assert!(
+        codex_storage_migration::read_plan(home.path())
+            .expect("retained plan")
+            .is_some()
+    );
+    assert_eq!(
+        service
+            .cancel(cancel_id)
+            .await
+            .expect("cancel plan-only return")
+            .state,
+        OperationState::Cancelled
+    );
+    assert!(
+        codex_storage_migration::read_plan(home.path())
+            .expect("plan cleared")
+            .is_none()
+    );
+    assert_eq!(
+        service
+            .status(true)
+            .await
+            .remote
+            .expect("remote reopened")
+            .state
+            .as_deref(),
+        Some("open")
+    );
+    assert_eq!(
+        service
+            .recover()
+            .await
+            .expect("no stranded cancelled plan")
+            .outcome,
+        RecoveryKind::Idle
+    );
+
     let plan = service.plan(PlanAction::Return).await.expect("plan again");
     let second_return = Uuid::new_v4();
-    let ready = service
+    let mut ready = service
         .start_return(second_return, plan.plan_id, confirmed)
         .await
         .expect("second export");
     assert_eq!(ready.state, OperationState::Ready);
-    let done = service.activate(second_return).await.expect("return");
+    service
+        .save(&mut ready, OperationState::Committing)
+        .expect("committing before intent");
+    if leftover_owned_plan {
+        // Crash after actual authority publication, before finish discards the owned plan.
+        let remote = service.connect().await.expect("remote before publication");
+        let staged_home = service.staged_home(second_return);
+        let returning = codex_storage_migration::ReturnCutover::new(
+            home.path().to_path_buf(),
+            staged_home.clone(),
+            codex_storage_migration::Migrator::new(
+                codex_storage_migration::SqliteSource::new(SqliteConfig::new_for_testing(
+                    staged_home.abs(),
+                ))
+                .relocated_from(home.path().to_path_buf()),
+                remote.pool().clone(),
+            ),
+        );
+        let owned_run = ready.run_id.expect("owned export run");
+        let intent = returning.prepare(owned_run).expect("genuine owned plan");
+        returning
+            .publish(&intent)
+            .await
+            .expect("retire exact SQL run");
+        returning.install().expect("install exported files");
+        codex_storage_authority::complete_cutover(home.path(), &intent)
+            .expect("publish local authority without discarding plan");
+        let actual_plan = codex_storage_migration::read_plan(home.path())
+            .expect("actual leftover plan")
+            .expect("plan survives authority publication");
+        assert_eq!(actual_plan.run_id, owned_run);
+        assert_eq!(actual_plan.staged_home, staged_home);
+        let published = service.status(true).await;
+        assert_eq!(published.authority, AuthorityLabel::Local);
+        assert_eq!(
+            published.remote.expect("retired SQL").state.as_deref(),
+            Some("retired")
+        );
+        remote.close().await;
+
+        // Wrong durable operation identity must never adopt or discard this genuine plan.
+        let mut wrong_owner = ready.clone();
+        wrong_owner.run_id = Some(Uuid::new_v4());
+        service
+            .save(&mut wrong_owner, OperationState::Committing)
+            .expect("wrong owner receipt");
+        assert!(service.recover().await.is_err());
+        let preserved_plan = codex_storage_migration::read_plan(home.path())
+            .expect("plan preserved after refusal")
+            .expect("wrong owner cannot discard");
+        assert_eq!(preserved_plan.run_id, actual_plan.run_id);
+        assert_eq!(preserved_plan.staged_home, actual_plan.staged_home);
+        service
+            .save(&mut ready, OperationState::Committing)
+            .expect("restore exact owner");
+    } else {
+        // Preserve the original process-loss-before-preparation regression.
+        assert!(
+            codex_storage_migration::read_plan(home.path())
+                .expect("no plan yet")
+                .is_none()
+        );
+    }
+    let recovery = service
+        .recover()
+        .await
+        .expect("recover exact committing owner");
+    assert_eq!(recovery.outcome, RecoveryKind::RolledForward);
+    assert!(
+        codex_storage_migration::read_plan(home.path())
+            .expect("owned plan cleanup")
+            .is_none()
+    );
+    let done = service
+        .operation(second_return)
+        .expect("returned operation");
     assert_eq!(done.state, OperationState::Active);
     assert_eq!(service.activate(second_return).await.expect("again"), done);
+    // The physical handoff succeeded but its final journal acknowledgement was lost.
+    let mut lost_ack = done.clone();
+    lost_ack.blocker = Some(BlockerCode::CutoverInProgress);
+    service
+        .save(&mut lost_ack, OperationState::Committing)
+        .expect("simulate lost Active ack");
+    assert!(
+        codex_storage_migration::read_plan(home.path())
+            .expect("completed plan discarded")
+            .is_none()
+    );
+    assert_eq!(
+        service
+            .recover()
+            .await
+            .expect("reconcile exact retired owner")
+            .outcome,
+        RecoveryKind::RolledForward
+    );
+    let reconciled = service.operation(second_return).expect("reconciled");
+    assert_eq!(reconciled.state, OperationState::Active);
+    assert_eq!(reconciled.blocker, None);
+    lost_ack.blocker = Some(BlockerCode::StagingFailed);
+    service
+        .save(&mut lost_ack, OperationState::Failed)
+        .expect("completed cleanup failure receipt");
+    assert_eq!(
+        service
+            .recover()
+            .await
+            .expect("exact completed failure evidence")
+            .outcome,
+        RecoveryKind::RolledForward
+    );
+    let completed = service
+        .operation(second_return)
+        .expect("failure reconciled");
+    assert_eq!(completed.state, OperationState::Active);
+    assert_eq!(completed.blocker, None);
+    assert_eq!(
+        service.operation(stale_id).expect("unrelated failure"),
+        stale
+    );
 
     // The home is local again, the dataset is retired, and the local files hold everything.
     let status = service.status(true).await;
@@ -652,4 +1096,236 @@ fn unknown_target_emptiness_still_blocks_migration() {
     );
     assert!(!plan.is_startable());
     assert_eq!(plan.blockers, vec![BlockerCode::TargetNotEmpty]);
+}
+
+fn test_profile(home: &Path) -> RemotePostgresProfile {
+    serde_json::from_value(serde_json::json!({
+        "endpoint": "localhost",
+        "port": 5432,
+        "database": "codex",
+        "namespace": "codex_storage",
+        "credential": {"source": "keyring", "id": "service-runtime"},
+        "tls": {"verification": "verify_full", "ca_certificate": home.join("ca.crt")},
+        "connect_timeout_seconds": 5,
+        "pool_acquire_timeout_seconds": 20,
+        "max_connections": 4
+    }))
+    .expect("profile")
+}
+
+fn owned_planned_return(operation_id: Uuid, dataset_id: Uuid) -> OperationRecord {
+    OperationRecord {
+        operation_id,
+        action: PlanAction::Return,
+        plan_digest: "digest".to_string(),
+        state: OperationState::Planned,
+        run_id: Some(Uuid::new_v4()),
+        return_source: Some(crate::ReturnSource {
+            dataset_id,
+            generation: 2,
+            destination: "localhost:5432/codex/codex_storage".to_string(),
+            failed_before_export: false,
+        }),
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        blocker: None,
+        copied: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn run_return_returns_existing_record_when_cross_process_lock_is_held() {
+    let home = tempfile::tempdir().expect("home");
+    let service = service(
+        home.path(),
+        home.path(),
+        Some(test_profile(home.path())),
+        Arc::new(MockKeyringStore::default()),
+    );
+    let record = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    service.journal.create(&record).expect("create");
+    let other_journal = crate::journal::Journal::new(home.path());
+    let lock = other_journal
+        .claim_return(record.operation_id)
+        .expect("hold cross-process return lock");
+    let mut copying = record.clone();
+    copying.state = OperationState::Copying;
+    other_journal.update(&copying).expect("advance state");
+
+    let returned = service
+        .run_return(record)
+        .await
+        .expect("locked retry returns durable record");
+    assert_eq!(returned.state, OperationState::Copying);
+    drop(lock);
+}
+
+#[tokio::test]
+async fn run_return_persists_failure_when_ownership_validation_fails() {
+    let home = tempfile::tempdir().expect("home");
+    let service = service(
+        home.path(),
+        home.path(),
+        Some(test_profile(home.path())),
+        Arc::new(MockKeyringStore::default()),
+    );
+    let record = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    service.journal.create(&record).expect("create");
+
+    let error = service
+        .run_return(record.clone())
+        .await
+        .expect_err("authority mismatch fails validation");
+    assert_eq!(error, StorageError(BlockerCode::DatasetMismatch));
+    let stored = service
+        .operation(record.operation_id)
+        .expect("failure persisted");
+    assert_eq!(stored.state, OperationState::Failed);
+    assert_eq!(stored.blocker, Some(BlockerCode::DatasetMismatch));
+}
+
+#[tokio::test]
+async fn cancel_allows_planned_return_after_source_drift_but_refuses_legacy_unowned() {
+    let home = tempfile::tempdir().expect("home");
+    let service = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let planned = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    service.journal.create(&planned).expect("create planned");
+    let cancelled = service
+        .cancel(planned.operation_id)
+        .await
+        .expect("cancel planned return without remote or matching source");
+    assert_eq!(cancelled.state, OperationState::Cancelled);
+    assert_eq!(cancelled.blocker, None);
+
+    let mut legacy = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    legacy.return_source = None;
+    service.journal.create(&legacy).expect("create legacy");
+    let error = service
+        .cancel(legacy.operation_id)
+        .await
+        .expect_err("legacy unowned return remains refused");
+    assert_eq!(error, StorageError(BlockerCode::OperationConflict));
+}
+
+#[tokio::test]
+async fn return_setup_failure_can_be_cancelled_after_restart_and_profile_drift() {
+    let home = tempfile::tempdir().expect("home");
+    let dataset = Uuid::new_v4();
+    codex_storage_authority::attach_remote_dataset(home.path(), dataset, 2).expect("authority");
+    let original = service(
+        home.path(),
+        home.path(),
+        Some(test_profile(home.path())),
+        Arc::new(MockKeyringStore::default()),
+    );
+    let record = owned_planned_return(Uuid::new_v4(), dataset);
+    original.journal.create(&record).expect("create");
+    // An empty mock keyring fails connection setup before a socket or export is opened.
+    for _ in 0..2 {
+        assert_eq!(
+            original.run_return(record.clone()).await,
+            Err(StorageError(BlockerCode::CredentialUnavailable))
+        );
+        let failed = original.operation(record.operation_id).expect("failed");
+        assert_eq!(failed.state, OperationState::Failed);
+        assert!(failed.return_unstarted());
+    }
+    let restarted = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let cancelled = restarted.cancel(record.operation_id).await.expect("cancel");
+    assert_eq!(cancelled.state, OperationState::Cancelled);
+    assert_eq!(cancelled.blocker, None);
+    assert_eq!(cancelled.run_id, record.run_id);
+}
+
+#[tokio::test]
+async fn return_setup_failure_cannot_discard_a_matching_cutover() {
+    let home = tempfile::tempdir().expect("home");
+    let dataset = Uuid::new_v4();
+    codex_storage_authority::attach_remote_dataset(home.path(), dataset, 2).expect("authority");
+    let service = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let mut record = owned_planned_return(Uuid::new_v4(), dataset);
+    service.journal.create(&record).expect("create");
+    service.fail(&mut record, BlockerCode::ConnectionFailed);
+    let intent = codex_storage_authority::begin_cutover(
+        home.path(),
+        record.run_id.expect("owned run"),
+        codex_storage_authority::ActiveBackend::Local,
+    )
+    .expect("intent");
+    assert_eq!(
+        service.cancel(record.operation_id).await,
+        Err(StorageError(BlockerCode::NoCandidateProfile))
+    );
+    assert_eq!(
+        service.operation(record.operation_id).expect("read"),
+        record
+    );
+    assert_eq!(
+        codex_storage_authority::read_cutover(home.path()).expect("read intent"),
+        Some(intent)
+    );
+}
+
+#[tokio::test]
+async fn return_retry_clears_the_blocker_and_preserves_possible_fences() {
+    let home = tempfile::tempdir().expect("home");
+    let service = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let mut record = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    service.journal.create(&record).expect("create");
+    service.fail(&mut record, BlockerCode::ConnectionFailed);
+    assert!(record.return_unstarted());
+    service
+        .save(&mut record, OperationState::Copying)
+        .expect("retry");
+    let copying = service.operation(record.operation_id).expect("read retry");
+    assert_eq!(copying.blocker, None);
+    assert!(!copying.return_unstarted());
+    service.fail(&mut record, BlockerCode::ConnectionFailed);
+    // A later retry can fail during setup even though an earlier export held the fence.
+    assert_eq!(
+        service.run_return(record.clone()).await,
+        Err(StorageError(BlockerCode::NoCandidateProfile))
+    );
+    assert_eq!(
+        service.cancel(record.operation_id).await,
+        Err(StorageError(BlockerCode::NoCandidateProfile))
+    );
+    let failed = service
+        .operation(record.operation_id)
+        .expect("read retry failure");
+    assert_eq!(failed.state, OperationState::Failed);
+    assert!(!failed.return_unstarted());
+}
+
+#[test]
+fn legacy_failed_return_requires_remote_proof() {
+    let mut record = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    record.transition_to(OperationState::Failed);
+    let mut legacy = serde_json::to_value(record).expect("serialize");
+    legacy["return_source"]
+        .as_object_mut()
+        .expect("return source")
+        .remove("failed_before_export");
+    let record: OperationRecord = serde_json::from_value(legacy).expect("read old journal");
+    assert!(!record.return_unstarted());
 }

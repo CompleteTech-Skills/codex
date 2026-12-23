@@ -105,6 +105,119 @@ async fn dataset_state(pool: &Arc<PostgresPool>, source: &SqliteSource) -> Activ
         .expect("activation state")
 }
 
+#[test]
+fn only_an_open_matching_generation_can_have_a_different_rollback_holder() {
+    let original = Uuid::new_v4();
+    let newer = Uuid::new_v4();
+    let source = ActivationTarget {
+        dataset_id: Uuid::new_v4(),
+        generation: 2,
+    };
+    let mut remote = ActivationState {
+        migrating: true,
+        retired: false,
+        run_id: Some(original),
+        dataset_id: Some(source.dataset_id),
+        generation: source.generation,
+    };
+    assert_eq!(remote.rollback_holder(original, source), Some(original));
+    remote.run_id = Some(newer);
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.migrating = false;
+    assert_eq!(remote.rollback_holder(original, source), Some(newer));
+    remote.retired = true;
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.retired = false;
+    remote.generation += 1;
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.generation = source.generation;
+    remote.dataset_id = Some(Uuid::new_v4());
+    assert_eq!(remote.rollback_holder(original, source), None);
+    remote.dataset_id = Some(source.dataset_id);
+    remote.run_id = None;
+    assert_eq!(remote.rollback_holder(original, source), None);
+}
+
+async fn abandoned_return_survives_another_export(
+    pool: &Arc<PostgresPool>,
+    source: &SqliteSource,
+    home: &Path,
+    plan_only: bool,
+) {
+    remote_authority(pool, source, home).await;
+    let stage_name = if plan_only {
+        "lost-plan-cleanup"
+    } else {
+        "lost-cleanup"
+    };
+    let (returning, run_id, stage) = staged_return(pool, home, stage_name, true).await;
+    let intent = returning.prepare(run_id).expect("prepare original");
+    let plan = install::read_plan(home).expect("saved plan").expect("plan");
+    let expected = ActivationTarget {
+        dataset_id: intent.dataset_id,
+        generation: i64::try_from(intent.from_generation).expect("generation"),
+    };
+    let original = Migrator::new(
+        SqliteSource::new(SqliteConfig::new_for_testing(stage.abs())),
+        pool.clone(),
+    );
+    assert!(matches!(
+        original
+            .abandon_export_after(run_id, expected, false, || {
+                Err(MigrationError::Staging("lost local cleanup".into()))
+            })
+            .await,
+        Err(MigrationError::Staging(_))
+    ));
+
+    if plan_only {
+        codex_storage_authority::abandon_cutover(home, &intent).expect("intent cleanup succeeded");
+    }
+    let other_stage = tempfile::tempdir().expect("another host");
+    let other = Migrator::new(
+        SqliteSource::new(SqliteConfig::new_for_testing(other_stage.path().abs())),
+        pool.clone(),
+    );
+    let fingerprint = other.source.fingerprint().await.expect("other fingerprint");
+    let (newer, _) = other
+        .begin(&fingerprint, "export", Some(Uuid::new_v4()), Some(expected))
+        .await
+        .expect("other host can claim the reopened dataset");
+    assert!(matches!(
+        returning.recover().await,
+        Err(CutoverError::Conflict)
+    ));
+    assert!(dataset_state(pool, source).await.migrating);
+    other
+        .abandon_export_owned(newer, expected)
+        .await
+        .expect("other host cancels");
+    let reopened = dataset_state(pool, source).await;
+    assert_eq!(reopened.run_id, Some(newer));
+    assert!(!reopened.migrating && !reopened.retired);
+    assert!(matches!(
+        other
+            .cleanup_superseded_export(run_id, newer, expected, other_stage.path(), || {
+                panic!("wrong fingerprint must never trigger local cleanup")
+            })
+            .await,
+        Err(MigrationError::TargetBusy)
+    ));
+    assert_eq!(
+        read_cutover(home).expect("original intent"),
+        (!plan_only).then_some(intent)
+    );
+    assert_eq!(install::read_plan(home).expect("original plan"), Some(plan));
+    assert!(matches!(
+        returning.recover().await,
+        Ok(RecoveryOutcome::RolledBack)
+    ));
+    assert_eq!(read_cutover(home).expect("intent released"), None);
+    assert_eq!(install::read_plan(home).expect("plan released"), None);
+    assert_eq!(backend(home), ActiveBackend::Remote);
+    assert_eq!(dataset_state(pool, source).await, reopened);
+}
+
 async fn completed_finish_is_repeatable(
     pool: &Arc<PostgresPool>,
     source: &SqliteSource,
@@ -501,6 +614,80 @@ pub(super) async fn return_phase(
         .await
         .expect("remote writes resume after the rollback");
 
+    // Rollback lost its intent before plan cleanup failed. The remaining plan must
+    // still reopen exactly its owned export instead of falsely reporting idle.
+    remote_authority(pool, source, home).await;
+    let (returning, run_id, _) = staged_return(pool, home, "rollback-plan-only", true).await;
+    let intent = returning.prepare(run_id).expect("prepare");
+    codex_storage_authority::abandon_cutover(home, &intent).expect("intent cleanup succeeded");
+    assert!(install::read_plan(home).expect("retained plan").is_some());
+    assert!(dataset_state(pool, source).await.migrating);
+    assert!(matches!(
+        returning.recover().await,
+        Ok(RecoveryOutcome::RolledBack)
+    ));
+    assert!(install::read_plan(home).expect("settled plan").is_none());
+    assert_eq!(backend(home), ActiveBackend::Remote);
+    let reopened = dataset_state(pool, source).await;
+    assert!(!reopened.migrating && !reopened.retired);
+    PostgresQueueStore::new(pool.clone())
+        .enqueue(threads[0].id, "{}".to_string())
+        .await
+        .expect("remote writes after plan-only rollback");
+
+    // Lose the process at the cleanup boundary. SQL must already be committed and the plan
+    // must still direct the next recovery to roll back, even for a verified export.
+    remote_authority(pool, source, home).await;
+    let (returning, run_id, staged_home) =
+        staged_return(pool, home, "rollback-plan-interrupted", true).await;
+    let intent = returning.prepare(run_id).expect("prepare");
+    codex_storage_authority::abandon_cutover(home, &intent).expect("intent removed");
+    let plan = install::read_plan(home).expect("read plan").expect("plan");
+    let staged_source = SqliteSource::new(SqliteConfig::new_for_testing(staged_home.abs()))
+        .relocated_from(home.to_path_buf());
+    let exporter = Migrator::new(staged_source, pool.clone());
+    let target = ActivationTarget {
+        dataset_id: intent.dataset_id,
+        generation: i64::try_from(intent.from_generation).expect("generation"),
+    };
+    assert!(matches!(
+        exporter
+            .abandon_export_after(run_id, target, false, || Err(MigrationError::Interrupted))
+            .await,
+        Err(MigrationError::Interrupted)
+    ));
+    assert_eq!(install::read_plan(home).expect("plan intact"), Some(plan));
+    let reopened = dataset_state(pool, source).await;
+    assert_eq!(reopened.run_id, Some(run_id));
+    assert!(!reopened.migrating && !reopened.retired);
+    assert!(matches!(
+        returning.recover().await,
+        Ok(RecoveryOutcome::RolledBack)
+    ));
+    assert!(install::read_plan(home).expect("recovered").is_none());
+    assert_eq!(backend(home), ActiveBackend::Remote);
+    assert_eq!(dataset_state(pool, source).await, reopened);
+
+    // Local authority was published, but the completed return's plan remains.
+    remote_authority(pool, source, home).await;
+    let (returning, run_id, _) = staged_return(pool, home, "completed-plan-only", true).await;
+    let intent = returning.prepare(run_id).expect("prepare");
+    returning.publish(&intent).await.expect("retire");
+    returning.install().expect("install");
+    codex_storage_authority::complete_cutover(home, &intent).expect("authority published");
+    assert!(install::read_plan(home).expect("cleanup pending").is_some());
+    assert!(matches!(
+        returning.recover().await,
+        Ok(RecoveryOutcome::RolledForward { generation: 3 })
+    ));
+    assert!(install::read_plan(home).expect("cleaned plan").is_none());
+    assert_eq!(backend(home), ActiveBackend::Local);
+    assert!(dataset_state(pool, source).await.retired);
+    assert!(matches!(
+        returning.recover().await,
+        Ok(RecoveryOutcome::Idle)
+    ));
+
     // Lost acknowledgement: the dataset was retired but nothing local moved. Recovery installs
     // the staged files and flips the records.
     remote_authority(pool, source, home).await;
@@ -588,6 +775,9 @@ pub(super) async fn return_phase(
     );
     assert_eq!(read_cutover(home).expect("intent"), None);
     assert_eq!(backend(home), ActiveBackend::Remote);
+    for plan_only in [false, true] {
+        abandoned_return_survives_another_export(pool, source, home, plan_only).await;
+    }
     completed_finish_is_repeatable(pool, source, home).await;
     reset_target(pool).await;
 }

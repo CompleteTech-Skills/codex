@@ -11,6 +11,12 @@ fn record(state: OperationState) -> OperationRecord {
         plan_digest: "owned".into(),
         state,
         run_id: Some(Uuid::from_u128(100)),
+        return_source: Some(ReturnSource {
+            dataset_id: Uuid::from_u128(101),
+            generation: 2,
+            destination: "fixture".into(),
+            failed_before_export: false,
+        }),
         created_at_ms: 1,
         updated_at_ms: 2,
         blocker: None,
@@ -112,7 +118,13 @@ fn update_failure_preserves_old_before_rename_and_visible_new_after_rename_witho
         );
         journal.update(&ready).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![ready.clone()]);
-        assert_eq!(Journal::new(home.path()).list(), vec![ready]);
+        assert_eq!(Journal::new(home.path()).list(), vec![ready.clone()]);
+        assert_eq!(
+            Journal::new(home.path())
+                .list_checked()
+                .expect("fresh recovered"),
+            vec![ready]
+        );
     }
 }
 
