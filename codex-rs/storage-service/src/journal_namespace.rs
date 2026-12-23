@@ -139,6 +139,21 @@ impl Namespace {
         self.chain.iter().rev().skip(1)
     }
     pub(super) fn open_regular(&self, basename: &OsStr, flags: libc::c_int) -> io::Result<File> {
+        // openat applies O_TRUNC before we can inspect the inode. Only a newly
+        // created, exclusive file may be opened for writing.
+        const CREATE: libc::c_int = libc::O_CREAT | libc::O_EXCL;
+        if ![
+            libc::O_RDONLY,
+            libc::O_WRONLY | CREATE,
+            libc::O_RDWR | CREATE,
+        ]
+        .contains(&flags)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal opens require read-only or exclusive creation",
+            ));
+        }
         self.revalidate()?;
         let component = name(basename)?;
         // SAFETY: retained leaf and exact relative basename; successful fd captured immediately.
@@ -194,5 +209,67 @@ impl Namespace {
             return Err(io::Error::last_os_error());
         }
         self.revalidate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn refusing_a_truncating_open_preserves_the_linked_file() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let namespace = Namespace::acquire(home.path(), false)?;
+        let original = home.path().join("original");
+        std::fs::write(&original, b"preserve this record")?;
+        std::fs::hard_link(&original, home.path().join("alias"))?;
+
+        let result = namespace.open_regular(OsStr::new("alias"), libc::O_WRONLY | libc::O_TRUNC);
+        assert_eq!(std::fs::read(original)?, b"preserve this record");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[test]
+    fn only_read_and_exclusive_create_are_allowed() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let namespace = Namespace::acquire(home.path(), false)?;
+        let name = OsStr::new("record");
+        for flags in [
+            libc::O_WRONLY | libc::O_CREAT,
+            libc::O_RDONLY | libc::O_CREAT,
+        ] {
+            assert_eq!(
+                namespace.open_regular(name, flags).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(!home.path().join(name).try_exists()?);
+        }
+        let create = libc::O_EXCL | libc::O_CREAT;
+        let mut file = namespace.open_regular(name, libc::O_WRONLY | create)?;
+        file.write_all(b"record")?;
+        assert_eq!(
+            namespace
+                .open_regular(name, libc::O_RDWR | create)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let existing = namespace.open_regular(name, libc::O_RDONLY)?;
+        assert!(same(&file, &existing)?);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_permissions_on_a_retained_directory_block_creation() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let namespace = Namespace::acquire(home.path(), false)?;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o720))?;
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+        assert!(namespace.open_regular(OsStr::new("new"), flags).is_err());
+        assert!(!home.path().join("new").try_exists()?);
+        Ok(())
     }
 }
