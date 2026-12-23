@@ -108,6 +108,7 @@ fn recovery_does_not_hide_a_corrupt_record_beside_a_valid_operation() {
         .expect_err("ownership evidence is incomplete");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(!error.to_string().contains("credential-canary"));
+    assert_eq!(journal.list(), vec![operation.clone()]);
     std::fs::remove_file(corrupt).expect("remove injected corruption");
     assert_eq!(
         journal.list_checked().expect("complete evidence"),

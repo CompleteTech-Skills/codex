@@ -1,4 +1,5 @@
 //! Unix descriptor-relative journal namespace. Caller must fence cooperative writers.
+use super::ListingMode;
 use std::ffi::CString;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -75,7 +76,7 @@ fn owned_directory(file: &File, sticky_ancestor: bool) -> io::Result<()> {
     Ok(())
 }
 impl Namespace {
-    pub(super) fn entries(&self, limit: usize) -> io::Result<Vec<OsString>> {
+    pub(super) fn entries(&self, limit: usize, mode: ListingMode) -> io::Result<Vec<OsString>> {
         self.revalidate()?;
         // SAFETY: literal relative current directory and original retained leaf.
         let fd = unsafe {
@@ -115,7 +116,10 @@ impl Namespace {
                 continue;
             }
             if entries.len() >= limit {
-                return Err(io::Error::other("journal entry limit"));
+                if mode == ListingMode::Display {
+                    break;
+                }
+                return Err(super::invalid_record("journal entry limit"));
             }
             entries.push(OsString::from_vec(name.to_vec()));
         }

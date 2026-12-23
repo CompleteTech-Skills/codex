@@ -64,6 +64,13 @@ pub struct OperationRecord {
     pub copied: Vec<(String, u64)>,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ListingMode {
+    Recovery,
+    Display,
+}
+
 /// The operation records of one home.
 pub(crate) struct Journal {
     directory: PathBuf,
@@ -170,17 +177,18 @@ impl Journal {
     pub(crate) fn list_checked(&self) -> io::Result<Vec<OperationRecord>> {
         #[cfg(unix)]
         {
-            self.list_owned()
+            self.list_owned(ListingMode::Recovery)
         }
         #[cfg(not(unix))]
         {
             self.list_checked_lexical()
         }
     }
+    /// Best-effort listing for display only. Recovery must use list_checked.
     pub(crate) fn list(&self) -> Vec<OperationRecord> {
         #[cfg(unix)]
         {
-            self.list_owned().unwrap_or_default()
+            self.list_owned(ListingMode::Display).unwrap_or_default()
         }
         #[cfg(not(unix))]
         {
