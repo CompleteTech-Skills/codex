@@ -104,11 +104,7 @@ impl Journal {
         #[cfg(not(unix))]
         file.sync_all()?;
         #[cfg(unix)]
-        self.sync(
-            &std::fs::File::open(&self.directory)?,
-            &self.directory,
-            "journal-parent",
-        )?;
+        self.sync_parent()?;
         self.notify(record);
         Ok(())
     }
@@ -126,11 +122,7 @@ impl Journal {
         file.sync_all()?;
         std::fs::rename(temporary, path)?;
         #[cfg(unix)]
-        self.sync(
-            &std::fs::File::open(&self.directory)?,
-            &self.directory,
-            "journal-parent",
-        )?;
+        self.sync_parent()?;
         self.notify(record);
         Ok(())
     }
@@ -163,6 +155,14 @@ impl Journal {
 
 #[cfg(unix)]
 impl Journal {
+    pub(crate) fn sync_parent(&self) -> io::Result<()> {
+        self.sync(
+            &std::fs::File::open(&self.directory)?,
+            &self.directory,
+            "journal-parent",
+        )
+    }
+
     fn sync(
         &self,
         file: &std::fs::File,

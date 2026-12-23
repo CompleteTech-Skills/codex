@@ -1,4 +1,7 @@
 use super::*;
+use codex_keyring_store::tests::MockKeyringStore;
+use codex_state::SqliteConfig;
+use codex_utils_absolute_path::test_support::PathExt;
 use std::sync::Arc;
 use std::sync::Mutex;
 fn record(state: OperationState) -> OperationRecord {
@@ -110,5 +113,49 @@ fn update_failure_preserves_old_before_rename_and_visible_new_after_rename_witho
         journal.update(&ready).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![ready.clone()]);
         assert_eq!(Journal::new(home.path()).list(), vec![ready]);
+    }
+}
+
+#[tokio::test]
+async fn terminal_service_retries_require_parent_sync_after_restart() {
+    for state in [OperationState::Active, OperationState::Cancelled] {
+        let home = tempfile::tempdir().unwrap();
+        let expected = record(state);
+        let id = expected.operation_id;
+        {
+            let (writer, probe, _) = fixture(home.path());
+            writer.create(&record(OperationState::Committing)).unwrap();
+            probe.lock().unwrap().fail = Some("journal-parent");
+            assert!(writer.update(&expected).is_err());
+            assert_eq!(writer.read(id).unwrap(), Some(expected.clone()));
+        }
+
+        let mut service = crate::StorageService::new(crate::StorageServiceInputs {
+            codex_home: home.path().to_path_buf(),
+            sqlite: SqliteConfig::new_for_testing(home.path().abs()),
+            candidate: None,
+            default_model_provider_id: "test".into(),
+            host_label: "test".into(),
+            keyring: Arc::new(MockKeyringStore::default()),
+        });
+        let (journal, probe, seen) = fixture(home.path());
+        service.journal = journal;
+        probe.lock().unwrap().fail = Some("journal-parent");
+        for result in [
+            Err(crate::StorageError(BlockerCode::Internal)),
+            Ok(expected),
+        ] {
+            let actual = if state == OperationState::Active {
+                service.activate(id).await
+            } else {
+                service.cancel(id).await
+            };
+            assert_eq!(actual, result);
+        }
+        assert_eq!(
+            probe.lock().unwrap().events,
+            vec![("journal-parent", home.path().join(DIRECTORY)); 2]
+        );
+        assert!(seen.lock().unwrap().is_empty());
     }
 }
