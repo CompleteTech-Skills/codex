@@ -906,18 +906,48 @@ async fn run_real_postgres_storage_service(state: &Path, leftover_owned_plan: bo
         // Wrong durable operation identity must never adopt or discard this genuine plan.
         let mut wrong_owner = ready.clone();
         wrong_owner.run_id = Some(Uuid::new_v4());
-        service
-            .save(&mut wrong_owner, OperationState::Committing)
-            .expect("wrong owner receipt");
+        let receipt = home
+            .path()
+            .join("storage-operations")
+            .join(format!("{second_return}.json"));
+        let original = std::fs::read(&receipt).expect("read exact owner receipt");
+        #[cfg(unix)]
+        {
+            // The Unix journal refuses to replace the export owner through a normal update.
+            assert!(
+                service
+                    .save(&mut wrong_owner.clone(), OperationState::Committing)
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(&receipt).expect("unchanged receipt"),
+                original
+            );
+        }
+        // Simulate external damage so recovery sees a valid record for the wrong run.
+        std::fs::write(
+            &receipt,
+            serde_json::to_vec(&wrong_owner).expect("encode wrong owner"),
+        )
+        .expect("inject wrong owner receipt");
+        assert_eq!(
+            service.operation(second_return).expect("wrong owner"),
+            wrong_owner
+        );
         assert!(service.recover().await.is_err());
         let preserved_plan = codex_storage_migration::read_plan(home.path())
             .expect("plan preserved after refusal")
             .expect("wrong owner cannot discard");
         assert_eq!(preserved_plan.run_id, actual_plan.run_id);
         assert_eq!(preserved_plan.staged_home, actual_plan.staged_home);
+        std::fs::write(&receipt, original).expect("restore exact owner receipt");
         service
             .save(&mut ready, OperationState::Committing)
-            .expect("restore exact owner");
+            .expect("save the restored owner");
+        assert_eq!(
+            service.operation(second_return).expect("exact owner"),
+            ready
+        );
     } else {
         // Preserve the original process-loss-before-preparation regression.
         assert!(
