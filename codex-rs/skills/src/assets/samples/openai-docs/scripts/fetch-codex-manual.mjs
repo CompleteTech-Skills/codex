@@ -79,7 +79,7 @@ const parseCurlHeaders = (rawHeaders) => {
   const statusMatch = /^HTTP\/\S+\s+(\d{3})/.exec(statusLine);
   if (!statusMatch) {
     throw new ManualFetchError(
-      `Could not parse HTTP status from curl response: ${statusLine}`
+      "Could not parse HTTP status from curl response: " + statusLine
     );
   }
 
@@ -101,41 +101,66 @@ const parseCurlHeaders = (rawHeaders) => {
 const tempFilePath = (cacheDir, suffix) =>
   path.join(
     cacheDir,
-    `.fetch-codex-manual-${process.pid}-${Date.now()}-${Math.random()
-      .toString(16)
-      .slice(2)}${suffix}`
+    ".fetch-codex-manual-" +
+      process.pid +
+      "-" +
+      Date.now() +
+      "-" +
+      Math.random().toString(16).slice(2) +
+      suffix
   );
+
+const invokeCurl = (curlName, args) => {
+  if (curlName === "curl.exe") {
+    return execFileAsync("curl.exe", args, { windowsHide: true });
+  }
+  return execFileAsync("curl", args, { windowsHide: true });
+};
 
 const requestManualWithCurl = async (url, { cacheDir, method, timeoutMs }) => {
   const headerPath = tempFilePath(cacheDir, ".headers");
   const bodyPath = tempFilePath(cacheDir, ".body");
   const curlNames =
     process.platform === "win32" ? ["curl.exe", "curl"] : ["curl"];
-  const args = [
-    "--silent",
-    "--show-error",
-    "--location",
-    "--dump-header",
-    headerPath,
-    "--output",
-    bodyPath,
-    "--user-agent",
-    USER_AGENT,
-    "--max-time",
-    String(Math.max(1, Math.ceil(timeoutMs / 1000))),
-  ];
-
-  if (method === "HEAD") {
-    args.push("--head");
-  } else {
-    args.push("--request", method);
-  }
-  args.push(url);
+  const maxTime = String(Math.max(1, Math.ceil(timeoutMs / 1000)));
+  const args =
+    method === "HEAD"
+      ? [
+          "--silent",
+          "--show-error",
+          "--location",
+          "--dump-header",
+          headerPath,
+          "--output",
+          bodyPath,
+          "--user-agent",
+          USER_AGENT,
+          "--max-time",
+          maxTime,
+          "--head",
+          url,
+        ]
+      : [
+          "--silent",
+          "--show-error",
+          "--location",
+          "--dump-header",
+          headerPath,
+          "--output",
+          bodyPath,
+          "--user-agent",
+          USER_AGENT,
+          "--max-time",
+          maxTime,
+          "--request",
+          method,
+          url,
+        ];
 
   let lastError;
   for (const curlName of curlNames) {
     try {
-      await execFileAsync(curlName, args, { windowsHide: true });
+      await invokeCurl(curlName, args);
       const [rawHeaders, body] = await Promise.all([
         readFile(headerPath, "utf8"),
         readFile(bodyPath, "utf8"),
@@ -158,7 +183,7 @@ const requestManualWithCurl = async (url, { cacheDir, method, timeoutMs }) => {
       cause: lastError,
     });
   }
-  throw new ManualFetchError(`${method} ${url} could not be fetched.`, {
+  throw new ManualFetchError(method + " " + url + " could not be fetched.", {
     cause: lastError,
   });
 };
@@ -199,7 +224,7 @@ const requestManual = async (url, { cacheDir, method, timeoutMs }) => {
       const response = await transport();
       if (!response.ok) {
         throw new ManualFetchError(
-          `${method} ${url} failed with HTTP ${response.status}.`
+          method + " " + url + " failed with HTTP " + response.status + "."
         );
       }
       return response;
@@ -208,7 +233,7 @@ const requestManual = async (url, { cacheDir, method, timeoutMs }) => {
     }
   }
 
-  throw new ManualFetchError(`${method} ${url} could not be fetched.`, {
+  throw new ManualFetchError(method + " " + url + " could not be fetched.", {
     cause: lastError,
   });
 };
@@ -216,7 +241,7 @@ const requestManual = async (url, { cacheDir, method, timeoutMs }) => {
 const readHeaderSha = (response) => {
   const value = response.headers.get(HASH_HEADER);
   if (!value || !/^[a-f0-9]{64}$/i.test(value)) {
-    throw new ManualFetchError(`Manual response is missing ${HASH_HEADER}.`);
+    throw new ManualFetchError("Manual response is missing " + HASH_HEADER + ".");
   }
   return value.toLowerCase();
 };
@@ -276,8 +301,8 @@ const defaultCacheDirCandidates = () => {
   });
 
   if (process.platform !== "win32") {
-    pushCandidate(`/private/tmp/${DEFAULT_CACHE_DIR_NAME}`);
-    pushCandidate(`/tmp/${DEFAULT_CACHE_DIR_NAME}`);
+    pushCandidate("/private/tmp/" + DEFAULT_CACHE_DIR_NAME);
+    pushCandidate("/tmp/" + DEFAULT_CACHE_DIR_NAME);
   }
 
   return candidates;
@@ -315,7 +340,7 @@ const buildOutline = (manual) => {
   let inFence = false;
 
   lines.forEach((line, index) => {
-    if (/^\s*(```|~~~)/.test(line)) {
+    if (/^\s*(\x60{3}|~{3})/.test(line)) {
       inFence = !inFence;
       return;
     }
@@ -360,13 +385,13 @@ const buildOutline = (manual) => {
     text: headings
       .map((heading) => {
         const indent = "  ".repeat(heading.level - minLevel);
-        return `${indent}- ${heading.title} (lines ${heading.startLine}-${heading.endLine})`;
+        return indent + "- " + heading.title + " (lines " + heading.startLine + "-" + heading.endLine + ")";
       })
       .join("\n"),
   };
 };
 
-const outlineMarkdown = (outline) => `# Codex Manual Outline\n\n${outline.text}\n`;
+const outlineMarkdown = (outline) => "# Codex Manual Outline\n\n" + outline.text + "\n";
 
 const manualStatusLine = (status) =>
   status.cacheStatus === "hit"
@@ -375,8 +400,8 @@ const manualStatusLine = (status) =>
 
 const formatResult = ({ status, outlineText }) =>
   [
-    `Manual path: ${status.manualPath}`,
-    `Outline path: ${status.outlinePath}`,
+    "Manual path: " + status.manualPath,
+    "Outline path: " + status.outlinePath,
     manualStatusLine(status),
     "",
     outlineText,
@@ -393,14 +418,14 @@ const readCachedManual = async (cacheDir, expectedSha256) => {
 
 const writeCachedManual = async (cacheDir, manual) => {
   await mkdir(cacheDir, { recursive: true });
-  const tmpPath = tempFilePath(cacheDir, `.${CACHE_FILE_NAME}.tmp`);
+  const tmpPath = tempFilePath(cacheDir, "." + CACHE_FILE_NAME + ".tmp");
   await writeFile(tmpPath, manual, "utf8");
   await rename(tmpPath, cacheFilePath(cacheDir));
 };
 
 const writeOutline = async (cacheDir, outlineText) => {
   await mkdir(cacheDir, { recursive: true });
-  const tmpPath = tempFilePath(cacheDir, `.${OUTLINE_FILE_NAME}.tmp`);
+  const tmpPath = tempFilePath(cacheDir, "." + OUTLINE_FILE_NAME + ".tmp");
   await writeFile(tmpPath, outlineText, "utf8");
   await rename(tmpPath, outlineFilePath(cacheDir));
 };
@@ -460,7 +485,7 @@ const fetchCodexManual = async ({
   const getHeaderSha256 = readHeaderSha(getResponse);
   if (getHeaderSha256 !== expectedSha256) {
     throw new ManualFetchError(
-      `${HASH_HEADER} changed between HEAD and GET for ${manualUrl}.`
+      HASH_HEADER + " changed between HEAD and GET for " + manualUrl + "."
     );
   }
 
@@ -469,7 +494,7 @@ const fetchCodexManual = async ({
   const manualHashMatches = actualSha256 === expectedSha256;
   if (!manualHashMatches) {
     throw new ManualFetchError(
-      `${HASH_HEADER} did not match the fetched manual body for ${manualUrl}.`
+      HASH_HEADER + " did not match the fetched manual body for " + manualUrl + "."
     );
   }
 
@@ -515,7 +540,7 @@ const parseArgs = (argv) => {
     } else if (arg === "--status-json") {
       args.statusJson = true;
     } else {
-      throw new ManualFetchError(`Unknown argument: ${arg}`);
+      throw new ManualFetchError("Unknown argument: " + arg);
     }
   }
 
@@ -542,13 +567,13 @@ const main = async () => {
 
 const envProxyHint = () => {
   if (proxyConfigured()) {
-    return "Hint: proxy env vars are present. This helper prefers `curl` in proxied sessions; if requests still fail, verify `curl` is installed and the proxy configuration is valid.";
+    return "Hint: proxy env vars are present. This helper prefers curl in proxied sessions; if requests still fail, verify curl is installed and the proxy configuration is valid.";
   }
   if (typeof fetch !== "function") {
-    return "Hint: native fetch is unavailable in this Node runtime. Install `curl` or use a newer Node version to fetch the manual.";
+    return "Hint: native fetch is unavailable in this Node runtime. Install curl or use a newer Node version to fetch the manual.";
   }
   if (process.platform === "win32") {
-    return "Hint: on Windows, pass a cache dir under `%TEMP%` or `%TMP%`.";
+    return "Hint: on Windows, pass a cache dir under %TEMP% or %TMP%.";
   }
   return null;
 };
@@ -564,12 +589,16 @@ const formatErrorDetails = (error) => {
     return details;
   }
 
-  return `${details}\n\nCause:\n${inspect(error.cause, {
-    breakLength: 120,
-    colors: false,
-    compact: false,
-    depth: 8,
-  })}`;
+  return (
+    details +
+    "\n\nCause:\n" +
+    inspect(error.cause, {
+      breakLength: 120,
+      colors: false,
+      compact: false,
+      depth: 8,
+    })
+  );
 };
 
 const isCliEntrypoint = () => {
@@ -583,7 +612,7 @@ const isCliEntrypoint = () => {
 
 if (isCliEntrypoint()) {
   main().catch((error) => {
-    console.error(`Error: ${error.message}`);
+    console.error("Error: " + error.message);
     const hint = envProxyHint();
     if (hint) {
       console.error(hint);
