@@ -769,6 +769,7 @@ fn owned_planned_return(operation_id: Uuid, dataset_id: Uuid) -> OperationRecord
             dataset_id,
             generation: 2,
             destination: "localhost:5432/codex/codex_storage".to_string(),
+            failed_before_export: false,
         }),
         created_at_ms: 1,
         updated_at_ms: 2,
@@ -854,4 +855,122 @@ async fn cancel_allows_planned_return_after_source_drift_but_refuses_legacy_unow
         .await
         .expect_err("legacy unowned return remains refused");
     assert_eq!(error, StorageError(BlockerCode::OperationConflict));
+}
+
+#[tokio::test]
+async fn return_setup_failure_can_be_cancelled_after_restart_and_profile_drift() {
+    let home = tempfile::tempdir().expect("home");
+    let dataset = Uuid::new_v4();
+    codex_storage_authority::attach_remote_dataset(home.path(), dataset, 2).expect("authority");
+    let original = service(
+        home.path(),
+        home.path(),
+        Some(test_profile(home.path())),
+        Arc::new(MockKeyringStore::default()),
+    );
+    let record = owned_planned_return(Uuid::new_v4(), dataset);
+    original.journal.create(&record).expect("create");
+    // An empty mock keyring fails connection setup before a socket or export is opened.
+    for _ in 0..2 {
+        assert_eq!(
+            original.run_return(record.clone()).await,
+            Err(StorageError(BlockerCode::CredentialUnavailable))
+        );
+        let failed = original.operation(record.operation_id).expect("failed");
+        assert_eq!(failed.state, OperationState::Failed);
+        assert!(failed.return_unstarted());
+    }
+    let restarted = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let cancelled = restarted.cancel(record.operation_id).await.expect("cancel");
+    assert_eq!(cancelled.state, OperationState::Cancelled);
+    assert_eq!(cancelled.blocker, None);
+    assert_eq!(cancelled.run_id, record.run_id);
+}
+
+#[tokio::test]
+async fn return_setup_failure_cannot_discard_a_matching_cutover() {
+    let home = tempfile::tempdir().expect("home");
+    let dataset = Uuid::new_v4();
+    codex_storage_authority::attach_remote_dataset(home.path(), dataset, 2).expect("authority");
+    let service = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let mut record = owned_planned_return(Uuid::new_v4(), dataset);
+    service.journal.create(&record).expect("create");
+    service.fail(&mut record, BlockerCode::ConnectionFailed);
+    let intent = codex_storage_authority::begin_cutover(
+        home.path(),
+        record.run_id.expect("owned run"),
+        codex_storage_authority::ActiveBackend::Local,
+    )
+    .expect("intent");
+    assert_eq!(
+        service.cancel(record.operation_id).await,
+        Err(StorageError(BlockerCode::NoCandidateProfile))
+    );
+    assert_eq!(
+        service.operation(record.operation_id).expect("read"),
+        record
+    );
+    assert_eq!(
+        codex_storage_authority::read_cutover(home.path()).expect("read intent"),
+        Some(intent)
+    );
+}
+
+#[tokio::test]
+async fn return_retry_clears_the_blocker_and_preserves_possible_fences() {
+    let home = tempfile::tempdir().expect("home");
+    let service = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let mut record = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    service.journal.create(&record).expect("create");
+    service.fail(&mut record, BlockerCode::ConnectionFailed);
+    assert!(record.return_unstarted());
+    service
+        .save(&mut record, OperationState::Copying)
+        .expect("retry");
+    let copying = service.operation(record.operation_id).expect("read retry");
+    assert_eq!(copying.blocker, None);
+    assert!(!copying.return_unstarted());
+    service.fail(&mut record, BlockerCode::ConnectionFailed);
+    // A later retry can fail during setup even though an earlier export held the fence.
+    assert_eq!(
+        service.run_return(record.clone()).await,
+        Err(StorageError(BlockerCode::NoCandidateProfile))
+    );
+    assert_eq!(
+        service.cancel(record.operation_id).await,
+        Err(StorageError(BlockerCode::NoCandidateProfile))
+    );
+    let failed = service
+        .operation(record.operation_id)
+        .expect("read retry failure");
+    assert_eq!(failed.state, OperationState::Failed);
+    assert!(!failed.return_unstarted());
+}
+
+#[test]
+fn legacy_failed_return_requires_remote_proof() {
+    let mut record = owned_planned_return(Uuid::new_v4(), Uuid::new_v4());
+    record.transition_to(OperationState::Failed);
+    let mut legacy = serde_json::to_value(record).expect("serialize");
+    legacy["return_source"]
+        .as_object_mut()
+        .expect("return source")
+        .remove("failed_before_export");
+    let record: OperationRecord = serde_json::from_value(legacy).expect("read old journal");
+    assert!(!record.return_unstarted());
 }

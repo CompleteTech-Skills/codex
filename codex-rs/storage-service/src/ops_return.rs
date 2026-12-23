@@ -197,6 +197,7 @@ impl StorageService {
                     .generation
                     .ok_or(StorageError(BlockerCode::DatasetMismatch))?,
                 destination: plan.destination,
+                failed_before_export: false,
             }),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
@@ -261,7 +262,6 @@ impl StorageService {
             Ok(config) => config,
             Err(error) => return Err(self.fail(record, error.0)),
         };
-        self.save(record, OperationState::Copying)?;
         let storage = match self.connect().await {
             Ok(storage) => storage,
             Err(error) => return Err(self.fail(record, error.0)),
@@ -279,6 +279,12 @@ impl StorageService {
                 return Err(self.fail(record, BlockerCode::StagingFailed));
             }
         };
+        // Once Copying is durable even a lost export acknowledgement requires remote proof.
+        if let Err(error) = self.save(record, OperationState::Copying) {
+            target.close().await;
+            storage.close().await;
+            return Err(error);
+        }
         let exporter = Migrator::new(self.staged_source(config), storage.pool().clone());
         let summary = match exporter.export_owned(&target, run_id, source).await {
             Ok(summary) => summary,
@@ -419,7 +425,7 @@ impl StorageService {
         if record.return_source.is_none() {
             return Err(StorageError(BlockerCode::OperationConflict));
         }
-        if record.state == OperationState::Planned
+        if record.return_unstarted()
             && !read_cutover(&self.inputs.codex_home)
                 .map_err(internal)?
                 .is_some_and(|intent| intent.run_id == run_id)

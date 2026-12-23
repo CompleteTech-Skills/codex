@@ -86,7 +86,7 @@ impl StorageService {
         record: &mut OperationRecord,
         state: OperationState,
     ) -> Result<(), StorageError> {
-        record.state = state;
+        record.transition_to(state);
         record.updated_at_ms = now_ms();
         self.journal.update(record).map_err(internal)
     }
