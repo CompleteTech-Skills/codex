@@ -469,7 +469,7 @@ async fn real_postgres_catalog_migration() {
             .await
             .expect("default namespace pool"),
     );
-    scenario(default_pool).await;
+    scenario(default_pool, None).await;
 
     // The same scenario runs unchanged in a separate named namespace of the same database.
     let namespace = NamedNamespace::new("codex_storage_isolation").expect("named namespace");
@@ -504,10 +504,10 @@ async fn real_postgres_catalog_migration() {
         .await
         .expect("named namespace pool"),
     );
-    scenario(named_pool).await;
+    scenario(named_pool, Some(&namespace)).await;
 }
 
-async fn scenario(pool: Arc<PostgresPool>) {
+async fn scenario(pool: Arc<PostgresPool>, namespace: Option<&NamedNamespace>) {
     let home = tempfile::tempdir().expect("source home");
     let threads = populate(home.path()).await;
     let config = SqliteConfig::new_for_testing(home.path().abs());
@@ -702,6 +702,6 @@ async fn scenario(pool: Arc<PostgresPool>) {
     );
     super::gate_tests::gate_phase(&pool, &source, threads[0].id).await;
     super::cutover_tests::cutover_phase(&pool, &source, home.path()).await;
-    super::export_tests::export_phase(&pool, &source, &threads).await;
+    super::export_tests::export_phase(&pool, &source, &threads, namespace).await;
     super::return_tests::return_phase(&pool, &source, home.path(), &threads).await;
 }
