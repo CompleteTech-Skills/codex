@@ -146,6 +146,49 @@ fn service(
 }
 
 #[tokio::test]
+async fn stale_return_recovery_cannot_cancel_an_export_that_reached_ready() {
+    let home = tempfile::tempdir().expect("home");
+    let service = service(
+        home.path(),
+        home.path(),
+        None,
+        Arc::new(MockKeyringStore::default()),
+    );
+    let mut ready = OperationRecord {
+        operation_id: Uuid::new_v4(),
+        action: PlanAction::Return,
+        plan_digest: "digest".into(),
+        state: OperationState::Verifying,
+        run_id: Some(Uuid::new_v4()),
+        return_source: Some(
+            serde_json::from_value(serde_json::json!({
+                "dataset_id": Uuid::new_v4(),
+                "generation": 2,
+                "destination": "localhost:5432/codex/codex_storage"
+            }))
+            .expect("owned source"),
+        ),
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        blocker: None,
+        copied: Vec::new(),
+    };
+    service.journal.create(&ready).expect("journal");
+    let stale = ready.clone();
+    service
+        .save(&mut ready, OperationState::Ready)
+        .expect("verified");
+    assert_eq!(
+        service.cancel_return(stale).await,
+        Err(StorageError(BlockerCode::OperationConflict))
+    );
+    assert_eq!(
+        service.operation(ready.operation_id).expect("unchanged"),
+        ready
+    );
+}
+
+#[tokio::test]
 async fn real_postgres_storage_service() {
     let Ok(state) = std::env::var("CODEX_TEST_POSTGRES_STORAGE_SERVICE_STATE") else {
         return;
@@ -553,6 +596,19 @@ async fn real_postgres_storage_service() {
         .plan(PlanAction::Return)
         .await
         .expect("fresh return plan");
+    // Leave an earlier failed request in the journal. It never acquired the fence
+    // and must not prevent either rollback or later completed-return recovery.
+    let stale_id = Uuid::new_v4();
+    let (stale, _) = service
+        .prepare_return(stale_id, plan.plan_id, confirmed)
+        .await
+        .expect("prepare earlier return");
+    assert_eq!(
+        wrong.run_return(stale).await,
+        Err(StorageError(BlockerCode::ConnectionFailed))
+    );
+    let stale = service.operation(stale_id).expect("failed before export");
+    assert_eq!(stale.state, OperationState::Failed);
     // A domain failure happens after the remote fence but before an install plan exists.
     // Recovery must use the pre-fence journal identity, not silently report Idle.
     let interrupted_id = Uuid::new_v4();
@@ -619,6 +675,7 @@ async fn real_postgres_storage_service() {
     assert_eq!(recovered.operations.len(), 1);
     assert_eq!(recovered.operations[0].operation_id, interrupted_id);
     assert_eq!(recovered.operations[0].state, OperationState::Cancelled);
+    assert_eq!(service.operation(stale_id).expect("earlier failure"), stale);
     assert_eq!(
         service
             .status(true)
@@ -742,6 +799,7 @@ async fn real_postgres_storage_service() {
     assert_eq!(service.activate(second_return).await.expect("again"), done);
     // The physical handoff succeeded but its final journal acknowledgement was lost.
     let mut lost_ack = done.clone();
+    lost_ack.blocker = Some(BlockerCode::CutoverInProgress);
     service
         .save(&mut lost_ack, OperationState::Committing)
         .expect("simulate lost Active ack");
@@ -758,10 +816,10 @@ async fn real_postgres_storage_service() {
             .outcome,
         RecoveryKind::RolledForward
     );
-    assert_eq!(
-        service.operation(second_return).expect("reconciled").state,
-        OperationState::Active
-    );
+    let reconciled = service.operation(second_return).expect("reconciled");
+    assert_eq!(reconciled.state, OperationState::Active);
+    assert_eq!(reconciled.blocker, None);
+    lost_ack.blocker = Some(BlockerCode::StagingFailed);
     service
         .save(&mut lost_ack, OperationState::Failed)
         .expect("completed cleanup failure receipt");
@@ -773,12 +831,14 @@ async fn real_postgres_storage_service() {
             .outcome,
         RecoveryKind::RolledForward
     );
+    let completed = service
+        .operation(second_return)
+        .expect("failure reconciled");
+    assert_eq!(completed.state, OperationState::Active);
+    assert_eq!(completed.blocker, None);
     assert_eq!(
-        service
-            .operation(second_return)
-            .expect("failure reconciled")
-            .state,
-        OperationState::Active
+        service.operation(stale_id).expect("unrelated failure"),
+        stale
     );
 
     // The home is local again, the dataset is retired, and the local files hold everything.
