@@ -283,6 +283,74 @@ pub fn verify_backup(plan: &InstallPlan) -> io::Result<bool> {
 #[cfg(test)]
 mod staged_sidecar_tests {
     use super::*;
+    use codex_state::SqliteConfig;
+    use codex_utils_absolute_path::test_support::PathExt;
+
+    #[tokio::test]
+    async fn committed_wal_blocks_planning_and_install_before_any_move() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let stage = tempfile::tempdir()?;
+        let config = SqliteConfig::new_for_testing(stage.path().abs());
+        let staged = config.state_db_path();
+        let live = SqliteConfig::new_for_testing(home.path().abs()).state_db_path();
+        let wal = staged.with_extension("sqlite-wal");
+        let run_id = Uuid::new_v4();
+        std::fs::write(&live, b"original live database")?;
+
+        let pool = config.open_read_write_pool(&staged).await?;
+        sqlx::query("CREATE TABLE fixture (value INTEGER NOT NULL)")
+            .execute(&pool)
+            .await?;
+        assert!(std::fs::metadata(&wal)?.len() > 0);
+        assert_eq!(
+            plan_install(home.path(), stage.path(), run_id)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!plan_path(home.path()).exists());
+        pool.close().await;
+
+        let plan = plan_install(home.path(), stage.path(), run_id)?;
+        let planned_digest = sha256_file(&staged)?;
+        let pool = config.open_read_write_pool(&staged).await?;
+        let mut writer = pool.acquire().await?;
+        sqlx::query("PRAGMA wal_autocheckpoint = 0")
+            .execute(&mut *writer)
+            .await?;
+        sqlx::query("INSERT INTO fixture VALUES (42)")
+            .execute(&mut *writer)
+            .await?;
+        // The row is committed but the planned main file still has its old contents.
+        let frames = std::fs::read(&wal)?;
+        assert!(!frames.is_empty());
+        assert_eq!(sha256_file(&staged)?, planned_digest);
+        assert_eq!(
+            install(home.path(), &plan).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!plan.backup_dir.exists());
+        assert_eq!(read_plan(home.path())?.as_ref(), Some(&plan));
+        assert_eq!(std::fs::read(&live)?, b"original live database");
+        assert_eq!(sha256_file(&staged)?, planned_digest);
+        assert_eq!(std::fs::read(&wal)?, frames);
+
+        let checkpoint: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *writer)
+            .await?;
+        assert_eq!(checkpoint, (0, 0, 0));
+        drop(writer);
+        pool.close().await;
+        // A real checkpoint changes the bytes and invalidates the original plan.
+        assert_ne!(sha256_file(&staged)?, planned_digest);
+        let reader = config.open_read_only_pool(&staged, None).await?;
+        let value: i64 = sqlx::query_scalar("SELECT value FROM fixture")
+            .fetch_one(&reader)
+            .await?;
+        assert_eq!(value, 42);
+        reader.close().await;
+        Ok(())
+    }
 
     #[test]
     fn late_staged_wal_refuses_before_backup_and_can_retry_the_same_plan() {
