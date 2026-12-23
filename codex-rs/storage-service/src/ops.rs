@@ -276,12 +276,25 @@ impl StorageService {
         self.save(record, OperationState::Ready)
     }
 
+    // The previous update synced the file before renaming it, but its directory
+    // sync may have failed. Finish that step on retry, even after a restart.
+    fn confirm_terminal(&self, record: OperationRecord) -> Result<OperationRecord, StorageError> {
+        #[cfg(unix)]
+        {
+            self.journal.sync_parent().map_err(internal)?;
+            if self.operation(record.operation_id)? != record {
+                return Err(StorageError(BlockerCode::OperationConflict));
+            }
+        }
+        Ok(record)
+    }
+
     /// Make a verified copy authoritative. Repeating the call after it succeeded returns the
     /// same record.
     pub async fn activate(&self, operation_id: Uuid) -> Result<OperationRecord, StorageError> {
         let mut record = self.operation(operation_id)?;
         match record.state {
-            OperationState::Active => return Ok(record),
+            OperationState::Active => return self.confirm_terminal(record),
             OperationState::Ready | OperationState::Committing => {}
             OperationState::Planned
             | OperationState::Copying
@@ -386,7 +399,7 @@ impl StorageService {
     pub async fn cancel(&self, operation_id: Uuid) -> Result<OperationRecord, StorageError> {
         let mut record = self.operation(operation_id)?;
         match record.state {
-            OperationState::Cancelled => return Ok(record),
+            OperationState::Cancelled => return self.confirm_terminal(record),
             OperationState::Active => return Err(StorageError(BlockerCode::AlreadyRemote)),
             OperationState::Planned
             | OperationState::Copying
